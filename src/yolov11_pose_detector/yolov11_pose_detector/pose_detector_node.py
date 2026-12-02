@@ -216,7 +216,7 @@ class YoloV11PoseDetectorNode(Node):
         self.status_sub = self.create_subscription(String, status_topic, self.general_status_callback, status_qos)
         
         self.latest_scan = None
-        self.scan_subscription = self.create_subscription(LaserScan, scan_topic, self.scan_callback, 10)
+        self.scan_subscription = self.create_subscription(LaserScan, scan_topic, self.scan_callback, qos_profile_sensor_data)
         self.info_subscription = self.create_subscription(CameraInfo, camera_info_topic, self.camera_info_callback, qos_profile_sensor_data)
         
         self.tf_buffer = tf2_ros.Buffer()
@@ -251,6 +251,31 @@ class YoloV11PoseDetectorNode(Node):
         self.tracker_mode = "Mono Est"
         self.fused_distance = 0.0
         self.gesture_active = False
+
+        # Close-range (<50cm) Standing-in-front Trigger Parameters & State
+        self.declare_parameter('enable_standing_trigger', True)
+        self.declare_parameter('standing_duration_sec', 2.0)
+        self.declare_parameter('standing_front_fov_deg', 45.0)
+        self.declare_parameter('standing_max_lidar_dist_m', 0.55)
+        self.declare_parameter('standing_min_lidar_points', 4)
+        self.declare_parameter('standing_center_margin_px', 220.0)
+        self.declare_parameter('standing_grace_sec', 0.6)
+        self.declare_parameter('standing_cooldown_sec', 10.0)
+
+        self.enable_standing_trigger = bool(self.get_parameter('enable_standing_trigger').value)
+        self.standing_duration = float(self.get_parameter('standing_duration_sec').value)
+        self.standing_half_fov_rad = np.radians(float(self.get_parameter('standing_front_fov_deg').value) * 0.5)
+        self.standing_max_lidar_dist = float(self.get_parameter('standing_max_lidar_dist_m').value)
+        self.standing_min_lidar_points = int(self.get_parameter('standing_min_lidar_points').value)
+        self.standing_center_margin_px = float(self.get_parameter('standing_center_margin_px').value)
+        self.standing_grace_sec = float(self.get_parameter('standing_grace_sec').value)
+        self.standing_cooldown_sec = float(self.get_parameter('standing_cooldown_sec').value)
+
+        self.standing_start_time = None
+        self.standing_last_seen_time = 0.0
+        self.last_standing_trigger_time = 0.0
+        self.standing_elapsed = 0.0
+        self.front_lidar_dist = None
 
     # ==========================================================================
     # Initialization & Status Helpers
@@ -325,10 +350,15 @@ class YoloV11PoseDetectorNode(Node):
 
     def _publish_general_status(self, status_str):
         """Updates internal status and publishes string to /general_status."""
+        prev_status = getattr(self, 'general_status', 'IDLE')
         self.general_status = status_str
         if status_str == "IDLE":
             self.navigation_status = "IDLE"
             self.target_type = "NONE"
+            self.standing_start_time = None
+            self.standing_elapsed = 0.0
+            if prev_status in ["SERVE", "RETURNING_HOME", "COMEBACK"]:
+                self.last_standing_trigger_time = time.time()
         msg = String()
         msg.data = status_str
         self.status_pub.publish(msg)
@@ -518,7 +548,7 @@ class YoloV11PoseDetectorNode(Node):
         start_time = cur_wall_time
         
         try:
-            if msg.encoding in ['mjpeg', '8UC1', 'jpeg', 'compressed'] or (len(msg.data) > 0 and msg.encoding not in ['bgr8', 'rgb8']):
+            if msg.encoding in ['mjpeg', '8UC1', 'jpeg', 'compressed']:
                 np_arr = np.frombuffer(msg.data, dtype=np.uint8)
                 cv_img = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
             else:
@@ -555,6 +585,7 @@ class YoloV11PoseDetectorNode(Node):
         num_persons = len(detections)
 
         # 2. Process Detections and Smart Multi-Person Selection
+        raw_waving = False
         if num_persons > 0:
             target_idx, target_det, raw_waving = self._select_target_person(detections)
 
@@ -588,8 +619,10 @@ class YoloV11PoseDetectorNode(Node):
         if self.navigation_status == "FAILED" and (cur_time - self.last_goal_failed_time) > 5.0:
             self.navigation_status = "IDLE"
 
-        # 4. Handle Navigation Action Triggering
+        # 4. Handle Navigation Action Triggering (Waving) & Close-Range Standing Trigger
         if self.gesture_active and target_goal_pose is not None:
+            self.standing_start_time = None
+            self.standing_elapsed = 0.0
             if self.general_status in ["IDLE", "SERVE"] and self.navigation_status in ["IDLE", "ARRIVED"]:
                 if (cur_time - self.last_goal_sent_time) > self.goal_cooldown_sec:
                     if target_goal_pose == "ALREADY_THERE":
@@ -608,6 +641,14 @@ class YoloV11PoseDetectorNode(Node):
                     self.get_logger().warn(
                         f"Hand-wave gesture detected, but ignored because robot is busy in state: general_status='{self.general_status}', nav_status='{self.navigation_status}'."
                     )
+        elif self._update_standing_trigger(detections, raw_waving, cur_time):
+            self.get_logger().info(
+                f"Person standing in front (lidar={self.front_lidar_dist:.2f}m <= {self.standing_max_lidar_dist:.2f}m) "
+                f"for {self.standing_duration:.1f}s! Triggering Web SERVE..."
+            )
+            self.navigation_status = "ARRIVED"
+            self.target_type = "NONE"
+            self._publish_general_status("SERVE")
 
         # 4. Performance FPS & HUD Render (skip HUD & publish if nobody subscribes)
         inf_time_ms = (time.time() - start_time) * 1000.0
@@ -909,6 +950,69 @@ class YoloV11PoseDetectorNode(Node):
         # Fallback to primary detection if no arm raised
         return 0, detections[0], False
 
+    def _check_front_lidar_presence(self):
+        """Checks 45-deg front cone on /scan for a person-sized cluster <= standing_max_lidar_dist_m."""
+        scan = self.latest_scan
+        if scan is None or len(scan.ranges) == 0:
+            return None
+
+        ranges = np.asarray(scan.ranges, dtype=np.float32)
+        angles = scan.angle_min + np.arange(len(ranges), dtype=np.float32) * scan.angle_increment
+        front_mask = np.abs(angles) <= self.standing_half_fov_rad
+        valid_mask = (
+            front_mask
+            & np.isfinite(ranges)
+            & (ranges >= max(0.05, float(scan.range_min)))
+            & (ranges <= self.standing_max_lidar_dist)
+        )
+        hits = ranges[valid_mask]
+        if len(hits) < self.standing_min_lidar_points:
+            return None
+        return float(np.median(hits))
+
+    def _update_standing_trigger(self, detections, raw_waving, cur_time):
+        """
+        Triggers SERVE directly to Web when a human stands within <50cm in front
+        (Camera confirms person + 45-deg front LiDAR confirms <=0.55m) for 2.0s.
+        """
+        if not self.enable_standing_trigger:
+            return False
+
+        if self.general_status != "IDLE" or self.navigation_status != "IDLE" or raw_waving:
+            self.standing_start_time = None
+            self.standing_elapsed = 0.0
+            self.front_lidar_dist = None
+            return False
+
+        if (cur_time - self.last_standing_trigger_time) < self.standing_cooldown_sec:
+            self.standing_start_time = None
+            self.standing_elapsed = 0.0
+            return False
+
+        has_center_person = any(
+            abs(((det['box'][0] + det['box'][2]) * 0.5) - self.c_x) <= self.standing_center_margin_px
+            for det in detections
+        )
+        front_dist = self._check_front_lidar_presence() if has_center_person else None
+        self.front_lidar_dist = front_dist
+
+        if has_center_person and front_dist is not None:
+            if self.standing_start_time is None:
+                self.standing_start_time = cur_time
+            self.standing_last_seen_time = cur_time
+            self.standing_elapsed = cur_time - self.standing_start_time
+            if self.standing_elapsed >= self.standing_duration:
+                self.standing_start_time = None
+                self.standing_elapsed = 0.0
+                self.last_standing_trigger_time = cur_time
+                return True
+        else:
+            if self.standing_start_time is not None and (cur_time - self.standing_last_seen_time) > self.standing_grace_sec:
+                self.standing_start_time = None
+                self.standing_elapsed = 0.0
+
+        return False
+
 
     def _process_person_tracking(self, kpts, kpts_conf):
         """Estimates distance, fuses LiDAR range data, and projects Nav2 target pose with moving average smoothing."""
@@ -1141,7 +1245,11 @@ class YoloV11PoseDetectorNode(Node):
         cv2.putText(img, dist_str, (20, 102), cv2.FONT_HERSHEY_SIMPLEX, 0.4, COLOR_WHITE, 1, cv2.LINE_AA)
 
         gest_color = COLOR_EMERALD if self.gesture_active else COLOR_WHITE
-        gest_str = "Gesture: TRIGGERED" if self.gesture_active else "Gesture: WAITING"
+        if self.standing_elapsed > 0.0 and self.front_lidar_dist is not None:
+            gest_str = f"Close: {self.front_lidar_dist:.2f}m ({self.standing_elapsed:.1f}/{self.standing_duration:.1f}s)"
+            gest_color = COLOR_AMBER
+        else:
+            gest_str = "Gesture: TRIGGERED" if self.gesture_active else "Gesture: WAITING"
         cv2.putText(img, gest_str, (20, 118), cv2.FONT_HERSHEY_SIMPLEX, 0.4, gest_color, 1, cv2.LINE_AA)
 
         status_color = COLOR_EMERALD if self.general_status in ["SERVE", "IDLE"] else COLOR_AMBER

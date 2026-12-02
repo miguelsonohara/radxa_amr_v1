@@ -2,7 +2,8 @@
 
 > [!IMPORTANT]
 > **QUY TẮC BẮT BUỘC (CRITICAL MANDATORY RULE):**
-> Trước khi thực hiện bất kỳ thay đổi code, sửa đổi file cấu hình, cài đặt gói hoặc can thiệp hệ thống, AI BẮT BUỘC PHẢI liệt kê danh sách chi tiết các công việc sắp làm (kèm lý do và phạm vi ảnh hưởng) để NGƯỜI DÙNG XÁC NHẬN trước, chỉ được phép tiến hành sau khi người dùng đồng ý.
+> 1. Trước khi thực hiện bất kỳ thay đổi code, sửa đổi file cấu hình, cài đặt gói hoặc can thiệp hệ thống, AI BẮT BUỘC PHẢI liệt kê danh sách chi tiết các công việc sắp làm (kèm lý do và phạm vi ảnh hưởng) để NGƯỜI DÙNG XÁC NHẬN trước, chỉ được phép tiến hành sau khi người dùng đồng ý.
+> 2. **Ưu tiên sửa tận gốc & tối ưu (No band-aids / workarounds):** Luôn tìm và ưu tiên phương án sửa đúng bản chất, tối ưu hệ thống thay vì giải pháp chắp vá/né lỗi ở tầng trên. Nếu nguyên nhân gốc nằm ở thành phần/repo khác (ví dụ firmware ESP32-S3 hoặc web gateway), phải chỉ rõ điểm cần sửa ở gốc trước khi đề xuất phương án tạm thời.
 
 Welcome to the **Receptionist Robot** project workspace. This workspace contains the ROS 2 Jazzy host packages (running on the Single-Board **Banana Pi BPI-CM4-IO / bananapicm4io**) and is integrated with low-level ESP32-S3 motor control firmware.
 

@@ -363,22 +363,39 @@ class RobotAgentROSNode:
                 return {"available": False, "message": "Chưa nhận được dữ liệu từ /battery_state"}
             return {"available": True, **self.latest_battery}
 
+    @staticmethod
+    def _tf_to_xy_yaw(tf) -> Tuple[float, float, float]:
+        x = tf.transform.translation.x
+        y = tf.transform.translation.y
+        q = tf.transform.rotation
+        yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+        return x, y, yaw
+
     def get_current_map_pose(self) -> Optional[List[float]]:
-        """Reads current robot pose [x, y, yaw] in map frame via TF2."""
+        """Reads current robot pose [x, y, yaw] in map frame via TF2 (with map->odom + odom->base_link fallback)."""
         if not (self.node and self.tf_buffer):
             return None
         try:
             tf = self.tf_buffer.lookup_transform(
                 "map", "base_link", rclpy.time.Time(), timeout=Duration(seconds=0.5)
             )
-            x = tf.transform.translation.x
-            y = tf.transform.translation.y
-            q = tf.transform.rotation
-            yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+            x, y, yaw = self._tf_to_xy_yaw(tf)
             return [round(x, 4), round(y, 4), round(yaw, 4)]
         except TransformException as e:
-            print(f"[robot_agent] TF lookup map->base_link failed: {e}")
-            return None
+            # Fallback: compose latest map->odom and odom->base_link to tolerate minor timestamp offsets
+            try:
+                tf_mo = self.tf_buffer.lookup_transform("map", "odom", rclpy.time.Time(), timeout=Duration(seconds=0.5))
+                tf_ob = self.tf_buffer.lookup_transform("odom", "base_link", rclpy.time.Time(), timeout=Duration(seconds=0.5))
+                mx, my, myaw = self._tf_to_xy_yaw(tf_mo)
+                ox, oy, oyaw = self._tf_to_xy_yaw(tf_ob)
+                cos_m, sin_m = math.cos(myaw), math.sin(myaw)
+                x = mx + cos_m * ox - sin_m * oy
+                y = my + sin_m * ox + cos_m * oy
+                yaw = math.atan2(math.sin(myaw + oyaw), math.cos(myaw + oyaw))
+                return [round(x, 4), round(y, 4), round(yaw, 4)]
+            except TransformException as e2:
+                print(f"[robot_agent] TF lookup map->base_link failed ({e}); fallback failed ({e2})")
+                return None
 
     def send_dock_goal(self, x: float, y: float, yaw: float) -> Tuple[bool, str]:
         """Sends DockRobot action goal using dynamic dock_pose (use_dock_id=False)."""
