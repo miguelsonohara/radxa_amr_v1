@@ -16,84 +16,22 @@ This launch file starts:
 import glob
 import os
 import subprocess
+import sys
 import xacro
 from ament_index_python.packages import get_package_share_directory
 
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, TimerAction
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, LogInfo, TimerAction
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
-ESP32_VIDS = ('1a86', '303a')   # QinHeng CH34x bridge / Espressif native USB
-LIDAR_VIDS = ('10c4',)          # Silicon Labs CP210x (RPLidar / HCLiDAR)
+_LAUNCH_DIR = os.path.dirname(os.path.realpath(__file__))
+if _LAUNCH_DIR not in sys.path:
+    sys.path.insert(0, _LAUNCH_DIR)
 
-
-def _usb_vid(dev):
-    """Returns the lowercase USB vendor ID of a tty node ('' if unknown)."""
-    try:
-        out = subprocess.check_output(['udevadm', 'info', '-q', 'property', '-n', dev],
-                                      text=True, stderr=subprocess.DEVNULL, timeout=2)
-        for line in out.splitlines():
-            if line.startswith('ID_VENDOR_ID='):
-                return line.split('=', 1)[1].strip().lower()
-    except Exception:
-        pass
-    return ''
-
-
-def _usable(dev, exclude):
-    """True if dev exists and is not the same physical node as exclude (symlinks resolved)."""
-    if not os.path.exists(dev):
-        return False
-    return exclude is None or os.path.realpath(dev) != os.path.realpath(exclude)
-
-
-def find_esp32_device(exclude=None):
-    """Dynamically detects ESP32-S3 serial port across board swaps (never returns the LiDAR port)."""
-    if _usable('/dev/robot_esp32', exclude):
-        return '/dev/robot_esp32'
-    # Anchor to usb-1a86_ prefix and verify VID so a LiDAR serial containing '1a86' in its hex UUID never matches
-    for pat in ['/dev/serial/by-id/usb-1a86_*', '/dev/serial/by-id/usb-wch*', '/dev/serial/by-id/usb-Espressif_*', '/dev/serial/by-id/*Single_Serial*']:
-        for dev in sorted(glob.glob(pat)):
-            if _usable(dev, exclude) and _usb_vid(dev) not in LIDAR_VIDS:
-                return dev
-    candidates = sorted(glob.glob('/dev/ttyACM*')) + sorted(glob.glob('/dev/ttyUSB*'))
-    for dev in candidates:
-        if _usable(dev, exclude) and _usb_vid(dev) in ESP32_VIDS:
-            return dev
-    for dev in candidates:
-        if _usable(dev, exclude) and _usb_vid(dev) not in LIDAR_VIDS:
-            return dev
-    return '/dev/ttyACM0'
-
-
-def find_lidar_device(exclude=None):
-    """Dynamically detects LiDAR serial port across sensor swaps (never returns the ESP32 port)."""
-    # 1. Onboard hardware UART (e.g. CON2 header UART_B on BPI-CM4IO is /dev/ttyAML7)
-    for tty_hw in ['/dev/ttyAML7', '/dev/ttyAML1', '/dev/ttyAML6', '/dev/ttyS1', '/dev/ttyS2']:
-        if _usable(tty_hw, exclude):
-            return tty_hw
-
-    # 2. Persistent udev symlinks
-    for symlink in ['/dev/robot_lidar', '/dev/rplidar']:
-        if _usable(symlink, exclude):
-            return symlink
-
-    # 3. Match by-id wildcards for Silicon Labs CP210x / CH34x / USB UART bridges
-    for pat in ['/dev/serial/by-id/usb-Silicon_Labs_*', '/dev/serial/by-id/*CP210*', '/dev/serial/by-id/*RPLIDAR*', '/dev/serial/by-id/*rplidar*']:
-        for dev in sorted(glob.glob(pat)):
-            if _usable(dev, exclude) and _usb_vid(dev) not in ESP32_VIDS:
-                return dev
-    candidates = sorted(glob.glob('/dev/ttyUSB*'))
-    for dev in candidates:
-        if _usable(dev, exclude) and _usb_vid(dev) in LIDAR_VIDS:
-            return dev
-    for dev in candidates:
-        if _usable(dev, exclude) and _usb_vid(dev) not in ESP32_VIDS:
-            return dev
-    return '/dev/ttyAML7' if os.path.exists('/dev/ttyAML7') else ('/dev/ttyAML1' if os.path.exists('/dev/ttyAML1') else '/dev/ttyUSB0')
+from _device_helpers import find_esp32_device, find_lidar_config, make_lidar_nodes
 
 
 def _is_usb_capture_cam(dev):
@@ -147,7 +85,7 @@ def generate_launch_description():
     # 2. Launch Arguments (Declared for easy runtime customization)
     # --------------------------------------------------------------------------
     default_esp32_port = find_esp32_device()
-    default_lidar_port = find_lidar_device(exclude=default_esp32_port)
+    default_lidar_port, default_lidar_driver, default_lidar_baudrate = find_lidar_config(exclude=default_esp32_port)
     default_cam_port, has_usb_cam = find_camera_device()
     
     # Use Simulation Time: Set to 'true' if running inside Gazebo/Webots, 
@@ -185,8 +123,14 @@ def generate_launch_description():
     # Lidar Baudrate: Speed of communication with LiDAR (115200 for HCLiDAR X2M, 460800 for RPLidar C1).
     declare_lidar_baudrate = DeclareLaunchArgument(
         'lidar_baudrate',
-        default_value='115200',
+        default_value=default_lidar_baudrate,
         description='Baudrate for HCLiDAR (115200) or RPLidar (460800)'
+    )
+
+    declare_lidar_driver = DeclareLaunchArgument(
+        'lidar_driver',
+        default_value=default_lidar_driver,
+        description='LiDAR driver to launch: sllidar (RPLiDAR USB) or hclidar (UART fallback)'
     )
 
     declare_scan_mode = DeclareLaunchArgument(
@@ -246,39 +190,8 @@ def generate_launch_description():
         output='screen'
     )
 
-    # B. Lidar Node: HCLiDAR Driver (X2M / X1 / Camsense)
-    lidar_node = Node(
-        package='hclidar_driver_ros2',
-        executable='hclidar_driver_ros2_node',
-        name='hclidar_driver_ros2_node',
-        parameters=[{
-            'port': LaunchConfiguration('lidar_port'),
-            'baudrate': LaunchConfiguration('lidar_baudrate'),
-            'lidar_model': LaunchConfiguration('lidar_model'),
-            'frame_id': 'laser',  # Must match the link name in URDF
-            'range_min': LaunchConfiguration('lidar_range_min'),
-            'range_max': 8.0
-        }],
-        output='screen'
-    )
-    # B2. Alternative: RPLidar Node (sllidar_ros2)
-    # lidar_node = Node(
-    #     package='sllidar_ros2',
-    #     executable='sllidar_node',
-    #     name='sllidar_node',
-    #     parameters=[{
-    #         'channel_type': 'serial',
-    #         'serial_port': LaunchConfiguration('lidar_port'),
-    #         'serial_baudrate': LaunchConfiguration('lidar_baudrate'),
-    #         'frame_id': 'laser',
-    #         'inverted': False,
-    #         'angle_compensate': True,
-    #         'scan_mode': LaunchConfiguration('scan_mode'),
-    #         'range_min': 0.25,
-    #         'range_max': 12.0
-    #     }],
-    #     output='screen'
-    # )
+    # B. Lidar Nodes: Auto-select RPLiDAR USB (sllidar_ros2) or UART HCLiDAR fallback
+    lidar_nodes = make_lidar_nodes()
 
     # C. Robot State Publisher Node
     # Publishes static TFs (e.g. base_link -> laser, base_link -> wheels) 
@@ -443,6 +356,7 @@ def generate_launch_description():
     ld.add_action(declare_serial_baudrate)
     ld.add_action(declare_lidar_port)
     ld.add_action(declare_lidar_baudrate)
+    ld.add_action(declare_lidar_driver)
     ld.add_action(declare_scan_mode)
     ld.add_action(declare_lidar_model)
     ld.add_action(declare_lidar_range_min)
@@ -452,8 +366,14 @@ def generate_launch_description():
     ld.add_action(declare_enable_wifi_receiver)
     
     # Add Core Driver & Hardware Nodes Immediately
+    ld.add_action(LogInfo(msg=[
+        '[bringup] LiDAR auto-select: driver=', LaunchConfiguration('lidar_driver'),
+        ' port=', LaunchConfiguration('lidar_port'),
+        ' baud=', LaunchConfiguration('lidar_baudrate'),
+    ]))
     ld.add_action(micro_ros_agent_node)
-    ld.add_action(lidar_node)
+    for ln in lidar_nodes:
+        ld.add_action(ln)
     ld.add_action(robot_state_publisher_node)
     ld.add_action(robot_localization_node)
     ld.add_action(arc_dock_detector_node)
