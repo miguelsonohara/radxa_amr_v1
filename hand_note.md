@@ -71,3 +71,4 @@ ros2 topic echo /scan --once
 # Dừng tất cả tiến trình ROS thủ công:
 bash -c "pkill -9 -f bringup; pkill -9 -f ros2; pkill -9 -f nav2; pkill -9 -f slam_toolbox; pkill -9 -f pose_detector; pkill -9 -f usb_cam; pkill -9 -f sllidar; pkill -9 -f hclidar; pkill -9 -f micro_ros; pkill -9 -f robot_agent; sleep 1; ps aux | grep -E 'ros|nav2|yolo'"
 ```
+agy --conversation=0479be16-e144-45b9-bb01-5e7534091878

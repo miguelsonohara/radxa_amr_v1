@@ -457,10 +457,10 @@ docking_server:
       staging_yaw_offset: 0.0
       # If true, listens to external Pose publisher/topic (/detected_dock_pose).
       use_external_detection_pose: true
-      use_battery_status: true
+      use_battery_status: false
       charging_threshold: 0.5
       use_stall_detection: false
-      external_detection_timeout: 1.5
+      external_detection_timeout: 2.5
       external_detection_translation_x: 0.0
       external_detection_translation_y: 0.0
       external_detection_rotation_roll: 0.0
@@ -479,6 +479,6 @@ docking_server:
       costmap_topic: "local_costmap/costmap_raw"
       footprint_topic: "local_costmap/published_footprint"
       transform_tolerance: 0.2
-      projection_time: 5.0
+      projection_time: 1.5
       simulation_step: 0.1
-      dock_collision_threshold: 0.15
+      dock_collision_threshold: 0.35
