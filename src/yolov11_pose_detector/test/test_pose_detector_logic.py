@@ -1,5 +1,9 @@
+import threading
+import cv2
 import pytest
 import numpy as np
+from cv_bridge import CvBridge
+from sensor_msgs.msg import Image
 from yolov11_pose_detector.pose_detector_node import YoloV11PoseDetectorNode
 
 
@@ -16,6 +20,11 @@ class MockPoseDetectorNode(YoloV11PoseDetectorNode):
         self.camera_laser_yaw_offset = 0.0
         self.arm_raise_head_margin = 0.15
         self.arm_raise_elbow_margin = 0.20
+        self.conf_threshold = 0.4
+        self.nms_threshold = 0.45
+        self.onnx_input_size = 320
+        self._undistort_lock = threading.Lock()
+        self.bridge = CvBridge()
 
 
 @pytest.fixture
@@ -145,4 +154,71 @@ def test_process_person_tracking_low_pixel_width(node):
 
     result = node._process_person_tracking(kpts, np.ones(17, dtype=np.float32))
     assert result is None
+
+
+def test_letterbox_and_inverse_postprocess(node):
+    """Verifies 640x480 letterbox preserves 4:3 aspect ratio and postprocess maps coordinates back accurately."""
+    img = np.zeros((480, 640, 3), dtype=np.uint8)
+    lb_img, ratio, (dw, dh) = node._letterbox(img, new_shape=(320, 320))
+
+    assert lb_img.shape == (320, 320, 3)
+    assert np.isclose(ratio, 0.5)
+    assert np.isclose(dw, 0.0)
+    assert np.isclose(dh, 40.0)
+    assert np.all(lb_img[0, 0] == [114, 114, 114])
+
+    # Prediction at letterbox center (160, 160), size (100, 120) -> orig (320, 240), size (200, 240)
+    preds = np.zeros((1, 56), dtype=np.float32)
+    preds[0, 0:5] = [160.0, 160.0, 100.0, 120.0, 0.9]
+    # Nose at (160, 100) in letterbox -> (320, 120) in orig
+    preds[0, 5:8] = [160.0, 100.0, 0.95]
+
+    dets = node._postprocess_yolo_pose(preds, orig_w=640, orig_h=480, ratio=ratio, pad=(dw, dh))
+    assert len(dets) == 1
+    assert dets[0]['box'] == (220, 120, 420, 360)
+    assert np.allclose(dets[0]['kpts'][0], [320.0, 120.0], atol=1e-3)
+
+
+def test_draw_detection_box_clamps_top_edge(node):
+    """Verifies ROI-based drawing clamps coordinates safely when bbox touches top-left edge."""
+    img = np.zeros((480, 640, 3), dtype=np.uint8)
+    node._draw_detection_box(img, (-5, 0, 120, 200), 0.88, label_prefix="Target (Waving)")
+    # ROI should have non-zero tint / bracket pixels inside [0:200, 0:120], outside remains 0
+    assert img[100, 60].sum() > 0
+    assert img[300, 300].sum() == 0
+
+
+def test_decode_image_msg_jpeg_mislabeled_yuv422_and_rgb8(node):
+    """Verifies JPEG SOI frames mislabeled as yuv422 and rgb8 frames decode to true BGR colors."""
+    # Pure red image in BGR: (0, 0, 255)
+    red_bgr = np.zeros((32, 32, 3), dtype=np.uint8)
+    red_bgr[:, :] = [0, 0, 255]
+
+    ok, jpg = cv2.imencode('.jpg', red_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+    assert ok
+    padded_jpg = jpg.tobytes() + b'\x00' * (32 * 32 * 2 - len(jpg))
+
+    msg_mjpeg = Image()
+    msg_mjpeg.height = 32
+    msg_mjpeg.width = 32
+    msg_mjpeg.encoding = 'yuv422'
+    msg_mjpeg.step = 64
+    msg_mjpeg.data = padded_jpg
+
+    decoded_mjpeg = node._decode_image_msg(msg_mjpeg)
+    assert decoded_mjpeg is not None
+    assert decoded_mjpeg.shape == (32, 32, 3)
+    # Red channel dominates; green/blue near 0
+    assert decoded_mjpeg[16, 16, 2] > 200
+    assert decoded_mjpeg[16, 16, 1] < 20
+    assert decoded_mjpeg[16, 16, 0] < 20
+
+    # rgb8 frame (R=255, G=0, B=0) should decode to BGR [0, 0, 255]
+    red_rgb = np.zeros((32, 32, 3), dtype=np.uint8)
+    red_rgb[:, :] = [255, 0, 0]
+    msg_rgb = node.bridge.cv2_to_imgmsg(red_rgb, encoding='rgb8')
+    decoded_rgb = node._decode_image_msg(msg_rgb)
+    assert decoded_rgb is not None
+    assert np.array_equal(decoded_rgb[16, 16], [0, 0, 255])
+
 

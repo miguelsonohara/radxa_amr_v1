@@ -47,16 +47,41 @@ def _is_usb_capture_cam(dev):
 
 
 def find_camera_device():
-    """Returns (device_path, found_bool) for a connected USB V4L2 capture camera."""
+    """Returns canonical (device_path, found_bool) for a connected USB V4L2 capture camera.
+    Resolves symlinks (e.g. /dev/v4l/by-id/* -> /dev/video1) because ros-jazzy usb_cam
+    mangles relative symlink targets into invalid paths like /dev/../../video1.
+    """
     if _is_usb_capture_cam('/dev/my_camera'):
-        return '/dev/my_camera', True
+        return os.path.realpath('/dev/my_camera'), True
     for dev in sorted(glob.glob('/dev/v4l/by-id/*-index0')):
         if os.path.exists(dev):
-            return dev, True
+            real_dev = os.path.realpath(dev)
+            if _is_usb_capture_cam(real_dev):
+                return real_dev, True
     for dev in sorted(glob.glob('/dev/video*')):
         if _is_usb_capture_cam(dev):
             return dev, True
     return '/dev/video0', False
+
+
+def select_camera_pixel_format(dev, found):
+    """Selects a valid ROS rgb8-emitting usb_cam pixel_format ('mjpeg2rgb' or 'yuyv2rgb').
+    Avoids 'raw_mjpeg' because ros-jazzy usb_cam mislabels raw MJPEG buffers as 'yuv422'.
+    """
+    if not found or not os.path.exists(dev):
+        return 'mjpeg2rgb'
+    try:
+        out = subprocess.check_output(
+            ['v4l2-ctl', '--device', dev, '--list-formats'],
+            text=True, stderr=subprocess.DEVNULL, timeout=2
+        )
+        if 'MJPG' in out:
+            return 'mjpeg2rgb'
+        if 'YUYV' in out:
+            return 'yuyv2rgb'
+    except Exception:
+        pass
+    return 'mjpeg2rgb'
 
 
 def generate_launch_description():
@@ -87,6 +112,7 @@ def generate_launch_description():
     default_esp32_port = find_esp32_device()
     default_lidar_port, default_lidar_driver, default_lidar_baudrate = find_lidar_config(exclude=default_esp32_port)
     default_cam_port, has_usb_cam = find_camera_device()
+    default_cam_pixel_format = select_camera_pixel_format(default_cam_port, has_usb_cam)
     
     # Use Simulation Time: Set to 'true' if running inside Gazebo/Webots, 
     # but 'false' when running on the actual Radxa and ESP32 hardware.
@@ -155,6 +181,12 @@ def generate_launch_description():
         'camera_device',
         default_value=default_cam_port,
         description='Video device path for usb_cam (auto-detected)'
+    )
+
+    declare_camera_pixel_format = DeclareLaunchArgument(
+        'camera_pixel_format',
+        default_value=default_cam_pixel_format,
+        description='usb_cam pixel format (mjpeg2rgb or yuyv2rgb)'
     )
 
     declare_enable_camera = DeclareLaunchArgument(
@@ -238,7 +270,7 @@ def generate_launch_description():
             'image_width': 640,
             'image_height': 480,
             'framerate': 10.0,
-            'pixel_format': 'raw_mjpeg',
+            'pixel_format': LaunchConfiguration('camera_pixel_format'),
             'io_method': 'mmap'
         }],
         output='screen'
@@ -361,6 +393,7 @@ def generate_launch_description():
     ld.add_action(declare_lidar_model)
     ld.add_action(declare_lidar_range_min)
     ld.add_action(declare_camera_device)
+    ld.add_action(declare_camera_pixel_format)
     ld.add_action(declare_enable_camera)
     ld.add_action(declare_enable_keepout)
     ld.add_action(declare_enable_wifi_receiver)

@@ -159,11 +159,18 @@ is_usb_capture_cam() {
 }
 
 find_camera_dev() {
+    local real_dev
     if is_usb_capture_cam "/dev/my_camera"; then
-        echo "/dev/my_camera"; return 0
+        real_dev=$(readlink -f "/dev/my_camera")
+        echo "$real_dev"; return 0
     fi
     for dev in /dev/v4l/by-id/*-index0; do
-        if [ -e "$dev" ]; then echo "$dev"; return 0; fi
+        if [ -e "$dev" ]; then
+            real_dev=$(readlink -f "$dev")
+            if is_usb_capture_cam "$real_dev"; then
+                echo "$real_dev"; return 0
+            fi
+        fi
     done
     for dev in /dev/video*; do
         if is_usb_capture_cam "$dev"; then echo "$dev"; return 0; fi
