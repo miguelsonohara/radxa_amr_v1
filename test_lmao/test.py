@@ -1,83 +1,138 @@
+import argparse
 import os
+import platform
 import signal
-import time
 import threading
+import time
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import cv2
 import numpy as np
-import onnxruntime as ort
 
-# ==============================================================================
-# Configuration
-# ==============================================================================
-MODEL_PATH = "/home/rctrobot/radxa_amr_v1/yolo11n-pose.onnx"
-VIDEO_PATH = "https://ambroise-unnavigated-maryland.ngrok-free.dev/video"
+# Model & camera configuration
+ONNX_MODEL_PATH = "/home/rctrobot/radxa_amr_v1/yolo11n-pose.onnx"
+NCNN_PARAM_PATH = "/home/rctrobot/radxa_amr_v1/yolo11n_pose.ncnn.param"
+NCNN_BIN_PATH = "/home/rctrobot/radxa_amr_v1/yolo11n_pose.ncnn.bin"
+CAMERA_INDEX = "https://ambroise-unnavigated-maryland.ngrok-free.dev/video"
+
 STREAM_HOST = "127.0.0.1"
 STREAM_PORT = 8081
 
+# Model & post-processing thresholds
 IMG_SIZE = 320
 CONF_THRES = 0.5
 IOU_THRES = 0.45
 
-# Threading & Stream Parameters
-ONNX_THREADS = 4          # Khớp với 4 nhân mạnh Cortex-A73 trên A311D
-TARGET_UI_FPS = 30.0      # Tốc độ làm tươi UI /result (mượt mà 30 FPS)
-STREAM_WIDTH = 640        # Resize nhẹ trước khi nén JPEG để giảm tải CPU & mạng
+# Runtime & stream settings
+DEFAULT_THREADS = min(4, os.cpu_count() or 2)
+WARMUP_FRAMES = 10
+TARGET_UI_FPS = 30.0
+STREAM_WIDTH = 640
 JPEG_QUALITY = 75
 
-# Gesture & Drawing Parameters
+# Raised-hand heuristics & temporal smoothing
 KP_CONF_THRES = 0.4
 ARM_RAISE_HEAD_MARGIN = 0.15
 ARM_RAISE_ELBOW_MARGIN = 0.20
 GESTURE_BUFFER_SIZE = 6
 GESTURE_TRIGGER_THRESH = 4
-SHOW_WINDOW = False       # Set True nếu có màn hình X11/GUI
+SHOW_WINDOW = False
 
-# Visual Constants (BGR)
+# BGR colors
 COLOR_NEON_BLUE = (255, 191, 0)
 COLOR_NEON_PINK = (203, 192, 255)
-COLOR_EMERALD   = (87, 207, 80)
-COLOR_AMBER     = (0, 165, 255)
+COLOR_EMERALD = (87, 207, 80)
+COLOR_AMBER = (0, 165, 255)
 COLOR_DARK_GRAY = (40, 40, 40)
-COLOR_WHITE     = (255, 255, 255)
+COLOR_WHITE = (255, 255, 255)
 
 SKELETON_CONNECTIONS = [
-    (0, 1), (0, 2), (1, 3), (2, 4),      # Facial landmarks
-    (5, 6),                              # Shoulders
-    (5, 7), (7, 9),                      # Left arm
-    (6, 8), (8, 10),                     # Right arm
-    (5, 11), (6, 12), (11, 12),          # Torso / Hips
-    (11, 13), (13, 15),                  # Left leg
-    (12, 14), (14, 16)                   # Right leg
+    (0, 1), (0, 2), (1, 3), (2, 4),  # head
+    (5, 6),                          # shoulders
+    (5, 7), (7, 9),                  # left arm
+    (6, 8), (8, 10),                 # right arm
+    (5, 11), (6, 12), (11, 12),      # torso
+    (11, 13), (13, 15),              # left leg
+    (12, 14), (14, 16),              # right leg
 ]
 
 stop_event = threading.Event()
 
 
-# ==============================================================================
-# System & YOLO Pre/Post-Processing
-# ==============================================================================
 def get_memory_mb():
-    """Returns current process physical RAM usage (RSS) in MB."""
+    """Read current RSS memory in MB on Linux."""
     try:
         with open("/proc/self/status", "r") as f:
             for line in f:
                 if line.startswith("VmRSS:"):
-                    # Value in /proc/self/status is in kB
                     return int(line.split()[1]) / 1024.0
     except OSError:
         pass
     return 0.0
 
 
+class PoseRunner:
+    """Unified wrapper so ONNX Runtime and NCNN run with identical settings."""
+
+    def __init__(self, backend="onnx", num_threads=2):
+        self.backend = backend.lower()
+        self.num_threads = num_threads
+
+        if self.backend == "onnx":
+            import onnxruntime as ort
+
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = num_threads
+            opts.inter_op_num_threads = 1
+            opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+
+            self.session = ort.InferenceSession(
+                ONNX_MODEL_PATH, opts, providers=["CPUExecutionProvider"]
+            )
+            self.input_name = self.session.get_inputs()[0].name
+
+        elif self.backend == "ncnn":
+            import ncnn
+
+            self.ncnn = ncnn
+            self.net = ncnn.Net()
+            self.net.opt.use_vulkan_compute = False
+            self.net.opt.num_threads = num_threads
+            self.net.load_param(NCNN_PARAM_PATH)
+            self.net.load_model(NCNN_BIN_PATH)
+            self.in_name = self.net.input_names()[0]
+            self.out_name = self.net.output_names()[0]
+        else:
+            raise ValueError(f"Unsupported backend: {backend}")
+
+    def infer(self, img_lb_bgr):
+        img_rgb = cv2.cvtColor(img_lb_bgr, cv2.COLOR_BGR2RGB)
+
+        if self.backend == "onnx":
+            blob = img_rgb.astype(np.float32) / 255.0
+            blob = np.transpose(blob, (2, 0, 1))[np.newaxis, ...]
+            return self.session.run(None, {self.input_name: blob})[0]
+
+        h, w = img_rgb.shape[:2]
+        mat_in = self.ncnn.Mat.from_pixels(
+            img_rgb, self.ncnn.Mat.PixelType.PIXEL_RGB, w, h
+        )
+        mat_in.substract_mean_normalize([], [1.0 / 255.0, 1.0 / 255.0, 1.0 / 255.0])
+
+        ex = self.net.create_extractor()
+        ex.input(self.in_name, mat_in)
+        _, mat_out = ex.extract(self.out_name)
+        return np.array(mat_out)
+
+
 def letterbox(img, new_shape=(320, 320), color=(114, 114, 114)):
-    """Resize keeping aspect ratio with Ultralytics gray padding (114, 114, 114)."""
-    shape = img.shape[:2]  # (height, width)
+    """Resize with aspect ratio preserved and pad to square."""
+    shape = img.shape[:2]
     ratio = min(new_shape[0] / shape[0], new_shape[1] / shape[1])
 
-    new_unpad = (int(round(shape[1] * ratio)), int(round(shape[0] * ratio)))  # (w, h)
+    new_unpad = (int(round(shape[1] * ratio)), int(round(shape[0] * ratio)))
     dw = (new_shape[1] - new_unpad[0]) / 2.0
     dh = (new_shape[0] - new_unpad[1]) / 2.0
 
@@ -92,8 +147,10 @@ def letterbox(img, new_shape=(320, 320), color=(114, 114, 114)):
 
 
 def postprocess_pose(outputs, orig_shape, ratio, pad, conf_thres=0.5, iou_thres=0.45):
-    """Filter confidence, run NMS, and inverse-map boxes + 17 keypoints to original image."""
-    preds = np.squeeze(outputs).T
+    """Filter low-confidence detections, run NMS, and map coords back to original frame."""
+    preds = np.squeeze(outputs)
+    if preds.ndim == 2 and preds.shape[0] == 56 and preds.shape[1] != 56:
+        preds = preds.T
 
     scores = preds[:, 4]
     mask = scores > conf_thres
@@ -103,6 +160,7 @@ def postprocess_pose(outputs, orig_shape, ratio, pad, conf_thres=0.5, iou_thres=
     if len(preds) == 0:
         return []
 
+    # Convert center (cx, cy, w, h) to top-left (x, y, w, h) for OpenCV NMS
     boxes_xywh = preds[:, :4].copy()
     boxes_xywh[:, 0] -= boxes_xywh[:, 2] / 2.0
     boxes_xywh[:, 1] -= boxes_xywh[:, 3] / 2.0
@@ -146,11 +204,8 @@ def postprocess_pose(outputs, orig_shape, ratio, pad, conf_thres=0.5, iou_thres=
     return results
 
 
-# ==============================================================================
-# Raised-Hand Detection & Target Selection
-# ==============================================================================
 def is_arm_raised(keypoints, kp_conf_thres=KP_CONF_THRES):
-    """Evaluates single-frame geometry on (17, 3) keypoints to detect a raised hand."""
+    """Check single-frame pose geometry to see if either hand is clearly raised."""
     kpts = keypoints[:, :2]
     kpts_conf = keypoints[:, 2]
 
@@ -158,6 +213,7 @@ def is_arm_raised(keypoints, kp_conf_thres=KP_CONF_THRES):
     l_el_conf, r_el_conf = kpts_conf[7], kpts_conf[8]
     l_wr_conf, r_wr_conf = kpts_conf[9], kpts_conf[10]
 
+    # Need at least one visible shoulder as a scale/position anchor
     if l_sh_conf <= kp_conf_thres and r_sh_conf <= kp_conf_thres:
         return False
 
@@ -197,7 +253,7 @@ def is_arm_raised(keypoints, kp_conf_thres=KP_CONF_THRES):
         else shoulder_avg_y - 0.65 * shoulder_dist
     )
 
-    # Reject 2 hands clutching/holding head
+    # Ignore false positives when both hands are holding/covering the head
     if l_wr_conf > kp_conf_thres and r_wr_conf > kp_conf_thres:
         l_near_head = (
             abs(kpts[9, 0] - head_center_x) < 0.75 * shoulder_dist
@@ -216,6 +272,7 @@ def is_arm_raised(keypoints, kp_conf_thres=KP_CONF_THRES):
         wrist_x, wrist_y = kpts[wrist_idx, 0], kpts[wrist_idx, 1]
         shoulder_y = kpts[shoulder_idx, 1]
 
+        # Image Y grows downward, so higher means smaller Y
         if wrist_y >= (head_top_y - ARM_RAISE_HEAD_MARGIN * shoulder_dist):
             return False
         if wrist_y >= (shoulder_y - 0.60 * shoulder_dist):
@@ -224,7 +281,7 @@ def is_arm_raised(keypoints, kp_conf_thres=KP_CONF_THRES):
             if wrist_y >= (kpts[elbow_idx, 1] - ARM_RAISE_ELBOW_MARGIN * shoulder_dist):
                 return False
 
-        # Reject single hand resting over head crown
+        # Ignore a single hand resting directly on top of the head
         if (
             abs(wrist_x - head_center_x) < 0.35 * shoulder_dist
             and wrist_y > (head_top_y - 0.35 * shoulder_dist)
@@ -238,7 +295,7 @@ def is_arm_raised(keypoints, kp_conf_thres=KP_CONF_THRES):
 
 
 def select_target_person(poses, frame_center_x):
-    """Selects the person with a raised hand closest to horizontal frame center."""
+    """Pick the waving person closest to the horizontal center of the frame."""
     candidates = []
     for idx, pose in enumerate(poses):
         if is_arm_raised(pose["keypoints"]):
@@ -253,11 +310,8 @@ def select_target_person(poses, frame_center_x):
     return 0, poses[0], False
 
 
-# ==============================================================================
-# Optimized Drawing & Visualization Logic (ROI-based, Zero Full-Frame Copy)
-# ==============================================================================
 def draw_detection_box(img, box, score, color=COLOR_AMBER, label_prefix="Person"):
-    """Draws corner brackets, ROI translucent tint, and label pill."""
+    """Draw corner brackets, subtle ROI tint, and confidence tag."""
     h_img, w_img = img.shape[:2]
     x1 = max(0, min(int(box[0]), w_img - 1))
     y1 = max(0, min(int(box[1]), h_img - 1))
@@ -267,12 +321,11 @@ def draw_detection_box(img, box, score, color=COLOR_AMBER, label_prefix="Person"
     box_w, box_h = x2 - x1, y2 - y1
     bracket_len = int(min(box_w, box_h) * 0.15)
 
-    # Tối ưu: chỉ blend màu trên vùng ROI nhỏ thay vì copy toàn khung hình
+    # Blend only inside the bounding box ROI to avoid copying the whole frame
     roi = img[y1:y2, x1:x2]
     tint = np.full(roi.shape, color, dtype=np.uint8)
     cv2.addWeighted(tint, 0.12, roi, 0.88, 0, roi)
 
-    # Corner brackets
     cv2.line(img, (x1, y1), (x1 + bracket_len, y1), color, 2)
     cv2.line(img, (x1, y1), (x1, y1 + bracket_len), color, 2)
     cv2.line(img, (x2, y1), (x2 - bracket_len, y1), color, 2)
@@ -282,7 +335,6 @@ def draw_detection_box(img, box, score, color=COLOR_AMBER, label_prefix="Person"
     cv2.line(img, (x2, y2), (x2 - bracket_len, y2), color, 2)
     cv2.line(img, (x2, y2), (x2, y2 - bracket_len), color, 2)
 
-    # Label pill
     label = f"{label_prefix}: {score:.2f}"
     (lw, lh), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
     tag_y1 = max(0, y1 - lh - 8)
@@ -291,7 +343,7 @@ def draw_detection_box(img, box, score, color=COLOR_AMBER, label_prefix="Person"
 
 
 def draw_skeleton(img, keypoints, kp_conf_thres=KP_CONF_THRES):
-    """Draws COCO skeleton connections and keypoint circles from (17, 3) keypoints."""
+    """Draw COCO bones and joint dots."""
     kpts = keypoints[:, :2]
     kpts_conf = keypoints[:, 2]
 
@@ -308,29 +360,27 @@ def draw_skeleton(img, keypoints, kp_conf_thres=KP_CONF_THRES):
             cv2.circle(img, center, 6, COLOR_WHITE, 1, cv2.LINE_AA)
 
 
-def draw_hud(img, ai_latency_ms, ai_fps, ui_fps, num_persons, gesture_active):
-    """Renders compact YOLOv11 gesture & performance telemetry HUD on ROI."""
-    hud_x, hud_y, hud_w, hud_h = 10, 10, 250, 148
+def draw_hud(img, backend, ai_latency_ms, ai_fps, ui_fps, num_persons, gesture_active):
+    """Draw small telemetry overlay in the top-left corner."""
+    hud_x, hud_y, hud_w, hud_h = 10, 10, 265, 148
     roi = img[hud_y:hud_y + hud_h, hud_x:hud_x + hud_w]
     bg = np.full(roi.shape, COLOR_DARK_GRAY, dtype=np.uint8)
     cv2.addWeighted(bg, 0.65, roi, 0.35, 0, roi)
 
     cv2.rectangle(img, (hud_x, hud_y), (hud_x + hud_w, hud_y + hud_h), COLOR_EMERALD, 1, cv2.LINE_AA)
-    cv2.putText(img, "YOLOv11 POSE GESTURE", (20, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.5, COLOR_EMERALD, 1, cv2.LINE_AA)
+    cv2.putText(img, f"YOLOv11-POSE ({backend.upper()})", (20, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.48, COLOR_EMERALD, 1, cv2.LINE_AA)
     cv2.line(img, (20, 38), (hud_x + hud_w - 10, 38), COLOR_EMERALD, 1)
 
-    cv2.putText(img, f"Stream UI: {ui_fps:.1f} FPS", (20, 56), cv2.FONT_HERSHEY_SIMPLEX, 0.42, COLOR_WHITE, 1, cv2.LINE_AA)
-    cv2.putText(img, f"AI Rate  : {ai_fps:.1f} FPS ({ai_latency_ms:.0f} ms)", (20, 76), cv2.FONT_HERSHEY_SIMPLEX, 0.42, COLOR_WHITE, 1, cv2.LINE_AA)
+    cv2.putText(img, f"Stream UI : {ui_fps:.1f} FPS", (20, 56), cv2.FONT_HERSHEY_SIMPLEX, 0.42, COLOR_WHITE, 1, cv2.LINE_AA)
+    cv2.putText(img, f"AI Rate   : {ai_fps:.1f} FPS ({ai_latency_ms:.0f} ms)", (20, 76), cv2.FONT_HERSHEY_SIMPLEX, 0.42, COLOR_WHITE, 1, cv2.LINE_AA)
 
     gest_color = COLOR_EMERALD if gesture_active else COLOR_WHITE
-    gest_str = "Gesture  : TRIGGERED" if gesture_active else "Gesture  : WAITING"
+    gest_str = "Gesture   : TRIGGERED" if gesture_active else "Gesture   : WAITING"
     cv2.putText(img, gest_str, (20, 98), cv2.FONT_HERSHEY_SIMPLEX, 0.42, gest_color, 1, cv2.LINE_AA)
     cv2.putText(img, f"Detections: {num_persons}", (20, 120), cv2.FONT_HERSHEY_SIMPLEX, 0.42, COLOR_WHITE, 1, cv2.LINE_AA)
 
 
-# ==============================================================================
-# Shared State & MJPEG Streaming Server (Condition-Driven)
-# ==============================================================================
+# Shared state between camera reader, AI thread, and MJPEG server
 state_lock = threading.Lock()
 latest_raw_frame = None
 latest_frame_id = 0
@@ -349,7 +399,8 @@ latest_jpeg = None
 latest_jpeg_seq = 0
 
 benchmark_stats = {
-    "latencies": [],
+    "e2e_latencies": [],    # preprocess + inference + postprocess
+    "infer_latencies": [],  # pure model forward pass only
     "max_ram": 0.0,
 }
 
@@ -371,7 +422,6 @@ class MJPEGHandler(BaseHTTPRequestHandler):
         try:
             while not stop_event.is_set():
                 with stream_cond:
-                    # Chỉ thức dậy khi có frame mới thực sự được render xong
                     stream_cond.wait_for(
                         lambda: latest_jpeg_seq != last_sent_seq or stop_event.is_set(),
                         timeout=0.5,
@@ -390,20 +440,17 @@ class MJPEGHandler(BaseHTTPRequestHandler):
         pass
 
 
-# ==============================================================================
-# Worker Threads: 1. Camera Reader | 2. AI Inference
-# ==============================================================================
 def camera_reader_worker():
-    """Liên tục xả buffer mạng từ ngrok, luôn giữ frame mới nhất không độ trễ."""
+    """Continuously read from the integrated camera so latest_raw_frame stays fresh."""
     global latest_raw_frame, latest_frame_id
 
-    cap = cv2.VideoCapture(VIDEO_PATH)
+    cap = cv2.VideoCapture(CAMERA_INDEX)
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
     while not stop_event.is_set():
         if not cap.isOpened():
             time.sleep(1.0)
-            cap.open(VIDEO_PATH)
+            cap.open(CAMERA_INDEX)
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             continue
 
@@ -420,8 +467,8 @@ def camera_reader_worker():
     cap.release()
 
 
-def ai_inference_worker(session, input_name):
-    """Chạy suy luận YOLOv11-Pose độc lập trên các nhân mạnh Cortex-A73."""
+def ai_inference_worker(runner):
+    """Run pose inference and gesture smoothing on the latest available frame."""
     gesture_buffer = deque(maxlen=GESTURE_BUFFER_SIZE)
     ema_ai_fps = 0.0
     last_processed_id = -1
@@ -440,16 +487,12 @@ def ai_inference_worker(session, input_name):
             continue
 
         t0 = time.perf_counter()
-
-        # 1. Tiền xử lý chuẩn YOLO
         img_lb, ratio, pad = letterbox(frame, new_shape=(IMG_SIZE, IMG_SIZE))
-        img = cv2.cvtColor(img_lb, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-        img = np.transpose(img, (2, 0, 1))[np.newaxis, ...]
 
-        # 2. Suy luận ONNX
-        outputs = session.run(None, {input_name: img})[0]
+        t_infer_start = time.perf_counter()
+        outputs = runner.infer(img_lb)
+        t_infer_ms = (time.perf_counter() - t_infer_start) * 1000.0
 
-        # 3. Hậu xử lý
         valid_poses = postprocess_pose(
             outputs,
             orig_shape=frame.shape[:2],
@@ -458,8 +501,8 @@ def ai_inference_worker(session, input_name):
             conf_thres=CONF_THRES,
             iou_thres=IOU_THRES,
         )
+        t_e2e_ms = (time.perf_counter() - t0) * 1000.0
 
-        # 4. Nhận diện giơ tay & lọc nhiễu chuỗi thời gian
         orig_w = frame.shape[1]
         raw_waving = False
         target_idx = -1
@@ -472,8 +515,7 @@ def ai_inference_worker(session, input_name):
 
         gesture_active = sum(gesture_buffer) >= GESTURE_TRIGGER_THRESH
 
-        dt = (time.perf_counter() - t0) * 1000.0
-        inst_fps = 1000.0 / max(dt, 1e-3)
+        inst_fps = 1000.0 / max(t_e2e_ms, 1e-3)
         ema_ai_fps = inst_fps if ema_ai_fps == 0.0 else (0.9 * ema_ai_fps + 0.1 * inst_fps)
 
         with state_lock:
@@ -481,27 +523,30 @@ def ai_inference_worker(session, input_name):
             latest_detections["target_idx"] = target_idx
             latest_detections["raw_waving"] = raw_waving
             latest_detections["gesture_active"] = gesture_active
-            latest_detections["ai_latency"] = dt
+            latest_detections["ai_latency"] = t_e2e_ms
             latest_detections["ai_fps"] = ema_ai_fps
 
         frame_count += 1
         current_ram = get_memory_mb()
-        benchmark_stats["latencies"].append(dt)
-        if current_ram > benchmark_stats["max_ram"]:
-            benchmark_stats["max_ram"] = current_ram
+
+        # Exclude initial warmup frames so cold-start allocation doesn't bias averages
+        if frame_count > WARMUP_FRAMES:
+            benchmark_stats["e2e_latencies"].append(t_e2e_ms)
+            benchmark_stats["infer_latencies"].append(t_infer_ms)
+            if current_ram > benchmark_stats["max_ram"]:
+                benchmark_stats["max_ram"] = current_ram
 
         if frame_count % 10 == 0:
+            tag = "WARMUP" if frame_count <= WARMUP_FRAMES else f"Frame {frame_count}"
             print(
-                f"AI Frame {frame_count} | Latency: {dt:.1f} ms ({ema_ai_fps:.1f} FPS) | "
+                f"[{runner.backend.upper()}] {tag} | "
+                f"Infer: {t_infer_ms:.1f} ms | E2E: {t_e2e_ms:.1f} ms ({ema_ai_fps:.1f} FPS) | "
                 f"RAM: {current_ram:.1f} MB | Poses: {len(valid_poses)} | HandRaised: {gesture_active}"
             )
 
 
-# ==============================================================================
-# Main Entry & Smooth 30 FPS Render Loop
-# ==============================================================================
 def handle_sigint(sig, frame):
-    print("\nĐang dừng hệ thống...")
+    print("\nShutting down...")
     stop_event.set()
     with stream_cond:
         stream_cond.notify_all()
@@ -510,35 +555,33 @@ def handle_sigint(sig, frame):
 def main():
     global latest_jpeg, latest_jpeg_seq
 
+    parser = argparse.ArgumentParser(description="YOLOv11-Pose integrated camera benchmark (ONNX vs NCNN)")
+    parser.add_argument("--backend", choices=["onnx", "ncnn"], default="onnx", help="Inference runtime")
+    parser.add_argument("--threads", type=int, default=DEFAULT_THREADS, help="CPU threads for inference")
+    args = parser.parse_args()
+
     signal.signal(signal.SIGINT, handle_sigint)
     signal.signal(signal.SIGTERM, handle_sigint)
 
-    # Tối ưu ONNX Runtime cho CPU ARM big.LITTLE
-    sess_options = ort.SessionOptions()
-    sess_options.intra_op_num_threads = ONNX_THREADS
-    sess_options.inter_op_num_threads = 1
-    sess_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-    sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    runner = PoseRunner(backend=args.backend, num_threads=args.threads)
 
-    session = ort.InferenceSession(MODEL_PATH, sess_options, providers=["CPUExecutionProvider"])
-    input_name = session.get_inputs()[0].name
-
-    # Khởi chạy HTTP MJPEG Server
     httpd = ThreadingHTTPServer((STREAM_HOST, STREAM_PORT), MJPEGHandler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    print(f"Live stream mượt 30 FPS sẵn sàng tại: http://{STREAM_HOST}:{STREAM_PORT}/result")
-    print(f"Khởi chạy trên kiến trúc: {os.uname().machine} | ONNX threads: {ONNX_THREADS}")
+    print(f"MJPEG stream ready at: http://{STREAM_HOST}:{STREAM_PORT}/result")
+    print(
+        f"System: {platform.machine()} ({os.cpu_count()} logical CPUs) | "
+        f"Camera: {CAMERA_INDEX} | Backend: {args.backend} | Threads: {args.threads}"
+    )
 
-    # Khởi chạy Camera Reader & AI Worker
     cam_thread = threading.Thread(target=camera_reader_worker, daemon=True)
-    ai_thread = threading.Thread(target=ai_inference_worker, args=(session, input_name), daemon=True)
+    ai_thread = threading.Thread(target=ai_inference_worker, args=(runner,), daemon=True)
     cam_thread.start()
     ai_thread.start()
 
     frame_interval = 1.0 / TARGET_UI_FPS
     ema_ui_fps = TARGET_UI_FPS
 
-    # Vòng lặp Render UI 30 FPS (vẽ kết quả AI mới nhất lên luồng video thời gian thực)
+    # Render loop: overlays latest AI results onto the live camera feed at ~30 FPS
     while not stop_event.is_set():
         t_start = time.perf_counter()
 
@@ -558,7 +601,6 @@ def main():
             time.sleep(0.01)
             continue
 
-        # Vẽ overlay lên frame mới nhất
         for idx, pose in enumerate(poses):
             is_waving_target = (idx == target_idx) and raw_waving
             box_color = COLOR_EMERALD if is_waving_target else COLOR_AMBER
@@ -569,6 +611,7 @@ def main():
 
         draw_hud(
             raw_frame,
+            backend=args.backend,
             ai_latency_ms=ai_latency,
             ai_fps=ai_fps,
             ui_fps=ema_ui_fps,
@@ -576,7 +619,6 @@ def main():
             gesture_active=gesture_active,
         )
 
-        # Resize nhẹ trước khi nén JPEG để giữ stream mượt và nhẹ CPU
         h, w = raw_frame.shape[:2]
         if w > STREAM_WIDTH:
             new_h = int(h * (STREAM_WIDTH / w))
@@ -609,13 +651,21 @@ def main():
     if SHOW_WINDOW:
         cv2.destroyAllWindows()
 
-    lats = benchmark_stats["latencies"]
-    if lats:
-        avg_ms = sum(lats) / len(lats)
-        print("\n=== KẾT QUẢ BENCHMARK (BPI-CM4) ===")
-        print(f"Tổng số frame AI xử lý : {len(lats)}")
-        print(f"Độ trễ AI trung bình   : {avg_ms:.2f} ms/frame (~{1000/avg_ms:.2f} FPS)")
-        print(f"RAM đỉnh tiêu thụ      : {benchmark_stats['max_ram']:.2f} MB / 4096 MB")
+    e2e = np.array(benchmark_stats["e2e_latencies"], dtype=np.float64)
+    inf = np.array(benchmark_stats["infer_latencies"], dtype=np.float64)
+    if len(e2e) > 0:
+        print(f"\n=== BENCHMARK ({args.backend.upper()} | {args.threads} threads | {platform.machine()}) ===")
+        print(f"Measured frames  : {len(e2e)} (after {WARMUP_FRAMES} warmup)")
+        print(
+            f"Forward pass     : avg {inf.mean():.2f} ms | "
+            f"p50 {np.percentile(inf, 50):.2f} ms | p95 {np.percentile(inf, 95):.2f} ms"
+        )
+        print(
+            f"End-to-end AI    : avg {e2e.mean():.2f} ms (~{1000.0 / e2e.mean():.2f} FPS) | "
+            f"p50 {np.percentile(e2e, 50):.2f} ms | p95 {np.percentile(e2e, 95):.2f} ms"
+        )
+        if benchmark_stats["max_ram"] > 0:
+            print(f"Peak RSS RAM     : {benchmark_stats['max_ram']:.2f} MB")
 
 
 if __name__ == "__main__":
