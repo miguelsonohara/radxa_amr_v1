@@ -46,14 +46,20 @@ import tf2_geometry_msgs  # noqa: F401 - registers PoseStamped/PointStamped with
 import tf2_ros
 from cv_bridge import CvBridge
 
-# ultralytics (PyTorch) is only needed for the .pt fallback / ONNX export path.
-# Keep it optional so the ONNX Runtime / NCNN CPU path works without installing torch on ARM.
-try:
-    from ultralytics import YOLO
-    HAS_ULTRALYTICS = True
-except ImportError:
-    YOLO = None
-    HAS_ULTRALYTICS = False
+from yolov11_pose_detector.yolox_wave_engine import (
+    CrowdPersonWaveTracker,
+    NCNNYOLODetector,
+    Wave1DCNNNumpy,
+    resolve_model_file,
+)
+
+# Disabled top-level imports so NCNN/YOLOX+1DCNN never loads torch/ultralytics/onnxruntime into RAM.
+# try:
+#     from ultralytics import YOLO
+#     HAS_ULTRALYTICS = True
+# except ImportError:
+YOLO = None
+HAS_ULTRALYTICS = False
 
 try:
     import ncnn
@@ -62,11 +68,12 @@ except ImportError:
     ncnn = None
     HAS_NCNN = False
 
-try:
-    import onnxruntime as ort
-    HAS_ONNXRUNTIME = True
-except ImportError:
-    HAS_ONNXRUNTIME = False
+# try:
+#     import onnxruntime as ort
+#     HAS_ONNXRUNTIME = True
+# except ImportError:
+ort = None
+HAS_ONNXRUNTIME = False
 
 
 # ==============================================================================
@@ -138,13 +145,28 @@ class YoloV11PoseDetectorNode(Node):
         self.declare_parameter('status_topic', '/general_status')
 
         self.declare_parameter('workspace_dir', '/home/rctrobot/radxa_amr_v1')
+        self.declare_parameter('detector_backend', 'yolox_cnn')
+        self.declare_parameter('yolox_param_path', '')
+        self.declare_parameter('yolox_bin_path', '')
+        self.declare_parameter('wave_npz_path', '')
+        self.declare_parameter('yolox_input_w', 320)
+        self.declare_parameter('yolox_input_h', 192)
+        self.declare_parameter('person_conf', 0.45)
+        self.declare_parameter('hand_conf', 0.22)
+        self.declare_parameter('wave_high', 0.50)
+        self.declare_parameter('wave_low', 0.18)
+        self.declare_parameter('wave_hold', 0.12)
+        self.declare_parameter('wave_confirm_frames', 2)
+        self.declare_parameter('max_person_missed', 8)
+        self.declare_parameter('person_avg_width', 0.48)
+
         self.declare_parameter('model_name', 'yolo11n-pose.onnx')
         self.declare_parameter('conf_threshold', 0.4)
         self.declare_parameter('nms_threshold', 0.45)
         self.declare_parameter('kp_conf_threshold', 0.4)
         self.declare_parameter('onnx_input_size', 320)
-        self.declare_parameter('onnx_threads', 4)
-        self.declare_parameter('target_fps', 3.0)
+        self.declare_parameter('onnx_threads', 2)
+        self.declare_parameter('target_fps', 10.0)
         self.declare_parameter('pin_ai_to_big_cores', True)
         self.declare_parameter('target_ui_fps', 30.0)
 
@@ -201,6 +223,21 @@ class YoloV11PoseDetectorNode(Node):
         status_topic = self.get_parameter('status_topic').value
 
         self.workspace_dir = self.get_parameter('workspace_dir').value
+        self.detector_backend = str(self.get_parameter('detector_backend').value).strip().lower()
+        self.yolox_param_path = str(self.get_parameter('yolox_param_path').value)
+        self.yolox_bin_path = str(self.get_parameter('yolox_bin_path').value)
+        self.wave_npz_path = str(self.get_parameter('wave_npz_path').value)
+        self.yolox_input_w = int(self.get_parameter('yolox_input_w').value)
+        self.yolox_input_h = int(self.get_parameter('yolox_input_h').value)
+        self.person_conf = float(self.get_parameter('person_conf').value)
+        self.hand_conf = float(self.get_parameter('hand_conf').value)
+        self.wave_high = float(self.get_parameter('wave_high').value)
+        self.wave_low = float(self.get_parameter('wave_low').value)
+        self.wave_hold = float(self.get_parameter('wave_hold').value)
+        self.wave_confirm_frames = int(self.get_parameter('wave_confirm_frames').value)
+        self.max_person_missed = int(self.get_parameter('max_person_missed').value)
+        self.person_avg_width = float(self.get_parameter('person_avg_width').value)
+
         self.model_name = self.get_parameter('model_name').value
         self.conf_threshold = float(self.get_parameter('conf_threshold').value)
         self.nms_threshold = float(self.get_parameter('nms_threshold').value)
@@ -280,6 +317,8 @@ class YoloV11PoseDetectorNode(Node):
 
         self._latest_ai_state = {
             'detections': [],
+            'valid_hands': [],
+            'rejected_hands': [],
             'target_idx': -1,
             'raw_waving': False,
             'gesture_active': False,
@@ -295,6 +334,9 @@ class YoloV11PoseDetectorNode(Node):
 
         self._big_cpu_cores = _detect_big_cpu_cores() if self.pin_ai_to_big_cores else set()
 
+        self.use_yolox_cnn = False
+        self.yolox_detector = None
+        self.wave_tracker = None
         self.use_ncnn = False
         self.ncnn_net = None
         self.use_onnx = False
@@ -389,7 +431,39 @@ class YoloV11PoseDetectorNode(Node):
                     pass
 
     def _init_yolo_model(self):
-        """Loads NCNN (fastest on ARM CPU), ONNX Runtime fallback, or PyTorch YOLO."""
+        """Loads YOLOX-Nano NCNN + Wave1DCNN (default) or legacy YOLO11-Pose backends."""
+        if self.detector_backend == 'yolox_cnn' and HAS_NCNN:
+            param_path = resolve_model_file('model.ncnn.param', self.workspace_dir, self.yolox_param_path)
+            bin_path = resolve_model_file('model.ncnn.bin', self.workspace_dir, self.yolox_bin_path)
+            wave_npz_path = resolve_model_file('wave_1dcnn.npz', self.workspace_dir, self.wave_npz_path)
+            if param_path and bin_path and wave_npz_path:
+                self.get_logger().info(
+                    f"Loading YOLOX+1DCNN NCNN pipeline ({self.onnx_threads} threads): "
+                    f"{param_path}, {wave_npz_path}"
+                )
+                self.yolox_detector = NCNNYOLODetector(
+                    param_path,
+                    bin_path,
+                    input_w=self.yolox_input_w,
+                    input_h=self.yolox_input_h,
+                    threads=self.onnx_threads,
+                )
+                wave_clf = Wave1DCNNNumpy(wave_npz_path)
+                self.wave_tracker = CrowdPersonWaveTracker(
+                    wave_clf,
+                    wave_high=self.wave_high,
+                    wave_low=self.wave_low,
+                    wave_hold=self.wave_hold,
+                    confirm_frames=self.wave_confirm_frames,
+                    max_person_missed=self.max_person_missed,
+                )
+                self.use_yolox_cnn = True
+                self.get_logger().info("YOLOX-Nano NCNN + Wave1DCNN initialized successfully!")
+                return
+            self.get_logger().warn(
+                "YOLOX+1DCNN model files not found; falling back to legacy YOLO11-Pose backend."
+            )
+
         base_stem = self.model_name.replace('.onnx', '').replace('.pt', '')
         ncnn_candidates = [
             (
@@ -778,8 +852,38 @@ class YoloV11PoseDetectorNode(Node):
 
                 orig_h, orig_w = cv_img.shape[:2]
 
-                # 1. Perform Inference (NCNN -> ONNX -> PyTorch)
-                if self.use_ncnn:
+                # 1. Perform Inference (YOLOX+1DCNN -> NCNN -> ONNX -> PyTorch)
+                valid_hands_px = []
+                rejected_hands_px = []
+                if self.use_yolox_cnn:
+                    persons, hands = self.yolox_detector.predict(
+                        cv_img,
+                        person_conf=self.person_conf,
+                        hand_conf=self.hand_conf,
+                        iou_thres=self.nms_threshold,
+                    )
+                    tracks, valid_hands, rejected_hands = self.wave_tracker.update(persons, hands)
+                    detections = []
+                    for tr in tracks:
+                        bx1, by1, bx2, by2 = tr['box']
+                        detections.append({
+                            'box': (int(bx1 * orig_w), int(by1 * orig_h), int(bx2 * orig_w), int(by2 * orig_h)),
+                            'score': float(tr['prob']),
+                            'tid': int(tr['tid']),
+                            'waving': bool(tr['waving']),
+                            'stage': int(tr['stage']),
+                            'kpts': None,
+                            'kpts_conf': None,
+                        })
+                    valid_hands_px = [
+                        ((int(h[0] * orig_w), int(h[1] * orig_h), int(h[2] * orig_w), int(h[3] * orig_h)), int(tid))
+                        for h, tid in valid_hands
+                    ]
+                    rejected_hands_px = [
+                        (int(h[0] * orig_w), int(h[1] * orig_h), int(h[2] * orig_w), int(h[3] * orig_h))
+                        for h in rejected_hands
+                    ]
+                elif self.use_ncnn:
                     detections = self._run_ncnn_inference(cv_img, orig_w, orig_h)
                 elif self.use_onnx:
                     detections = self._run_onnx_inference(cv_img, orig_w, orig_h)
@@ -793,9 +897,16 @@ class YoloV11PoseDetectorNode(Node):
 
                 if len(detections) > 0:
                     target_idx, target_det, raw_waving = self._select_target_person(detections)
-                    self.gesture_buffer.append(raw_waving)
-                    self.gesture_active = sum(self.gesture_buffer) >= self.gesture_trigger_thresh
-                    target_goal_pose = self._process_person_tracking(target_det['kpts'], target_det['kpts_conf'])
+                    if self.use_yolox_cnn:
+                        # CrowdPersonWaveTracker already maintains 12-frame CNN + hysteresis confirmation
+                        self.gesture_active = raw_waving
+                    else:
+                        self.gesture_buffer.append(raw_waving)
+                        self.gesture_active = sum(self.gesture_buffer) >= self.gesture_trigger_thresh
+                    if target_det.get('kpts') is not None:
+                        target_goal_pose = self._process_person_tracking(target_det['kpts'], target_det['kpts_conf'])
+                    else:
+                        target_goal_pose = self._process_person_tracking_from_box(target_det['box'])
                 else:
                     self.gesture_buffer.append(False)
                     self.gesture_active = False
@@ -847,6 +958,8 @@ class YoloV11PoseDetectorNode(Node):
                 with self._state_lock:
                     self._latest_ai_state = {
                         'detections': detections,
+                        'valid_hands': valid_hands_px,
+                        'rejected_hands': rejected_hands_px,
                         'target_idx': target_idx,
                         'raw_waving': raw_waving,
                         'gesture_active': self.gesture_active,
@@ -897,15 +1010,36 @@ class YoloV11PoseDetectorNode(Node):
                     nav_status = self.navigation_status
 
                 detections = ai_state['detections']
+                valid_hands = ai_state.get('valid_hands', [])
+                rejected_hands = ai_state.get('rejected_hands', [])
                 target_idx = ai_state['target_idx']
                 raw_waving = ai_state['raw_waving']
 
+                for hx1, hy1, hx2, hy2 in rejected_hands:
+                    cv2.rectangle(raw_frame, (hx1, hy1), (hx2, hy2), (120, 120, 120), 1)
+                for (hx1, hy1, hx2, hy2), owner_tid in valid_hands:
+                    cv2.rectangle(raw_frame, (hx1, hy1), (hx2, hy2), (0, 255, 120), 2)
+                    cv2.putText(
+                        raw_frame, f"H->P{owner_tid}",
+                        (hx1, max(16, hy1 - 4)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 120), 1,
+                    )
+
                 for idx, det in enumerate(detections):
                     is_selected_waving = (idx == target_idx) and raw_waving
-                    box_color = COLOR_EMERALD if is_selected_waving else COLOR_AMBER
-                    label_prefix = "Target (Waving)" if is_selected_waving else "Person"
+                    is_det_waving = bool(det.get('waving', is_selected_waving))
+                    box_color = COLOR_EMERALD if (is_selected_waving or is_det_waving) else COLOR_AMBER
+                    if 'tid' in det:
+                        label_prefix = (
+                            f"ID {det['tid']} WAVE[S{det.get('stage', 1)}]"
+                            if is_det_waving
+                            else f"ID {det['tid']}"
+                        )
+                    else:
+                        label_prefix = "Target (Waving)" if is_selected_waving else "Person"
                     self._draw_detection_box(raw_frame, det['box'], det['score'], color=box_color, label_prefix=label_prefix)
-                    self._draw_skeleton(raw_frame, det['kpts'], det['kpts_conf'])
+                    if det.get('kpts') is not None and det.get('kpts_conf') is not None:
+                        self._draw_skeleton(raw_frame, det['kpts'], det['kpts_conf'])
 
                 self.ui_fps = ema_ui_fps
                 self._draw_hud(
@@ -1214,12 +1348,19 @@ class YoloV11PoseDetectorNode(Node):
     def _select_target_person(self, detections):
         """
         Smart Multi-Person Selection:
-        Scans all detected persons, identifies candidates with raised arms,
+        Scans all detected persons, identifies candidates waving,
         and selects the candidate closest to the camera frame center (c_x).
         """
         waving_candidates = []
         for idx, det in enumerate(detections):
-            if self._is_arm_raised(det['kpts'], det['kpts_conf']):
+            if 'waving' in det:
+                is_waving = bool(det['waving'])
+            elif det.get('kpts') is not None and det.get('kpts_conf') is not None:
+                is_waving = self._is_arm_raised(det['kpts'], det['kpts_conf'])
+            else:
+                is_waving = False
+
+            if is_waving:
                 box = det['box']
                 center_x = (box[0] + box[2]) / 2.0
                 dist_to_center = abs(center_x - self.c_x)
@@ -1346,6 +1487,26 @@ class YoloV11PoseDetectorNode(Node):
             body_center_v = shoulder_center_v
 
         d_lidar = self._fuse_lidar_distance(body_center_u, body_center_v, Z_est)
+        return self._project_and_smooth_target(body_center_u, body_center_v, d_lidar)
+
+    def _process_person_tracking_from_box(self, box):
+        """Estimates distance from person bbox width, fuses LiDAR range, and projects Nav2 target pose."""
+        box_w = float(box[2] - box[0])
+        box_h = float(box[3] - box[1])
+        if box_w <= 5.0 or box_h <= 10.0:
+            return None
+
+        f_x, f_y, c_x, c_y = self._get_intrinsics()
+        Z_est = float(np.clip((self.person_avg_width * f_x) / box_w, 0.8, 8.0))
+        body_center_u = (float(box[0]) + float(box[2])) * 0.5
+        body_center_v = float(box[1]) + 0.35 * box_h
+
+        d_lidar = self._fuse_lidar_distance(body_center_u, body_center_v, Z_est)
+        return self._project_and_smooth_target(body_center_u, body_center_v, d_lidar)
+
+    def _project_and_smooth_target(self, body_center_u, body_center_v, d_lidar):
+        """Projects fused 3D target point to map frame, smooths history, and builds safety goal pose."""
+        f_x, f_y, c_x, c_y = self._get_intrinsics()
         self.fused_distance = d_lidar
 
         Z_cam = d_lidar
@@ -1510,10 +1671,13 @@ class YoloV11PoseDetectorNode(Node):
         cv2.addWeighted(bg, 0.65, roi, 0.35, 0, roi)
 
         cv2.rectangle(img, (hud_x, hud_y), (hud_x + hud_w, hud_y + hud_h), COLOR_EMERALD, 1, cv2.LINE_AA)
-        cv2.putText(img, "YOLOv11 SENSOR FUSION", (20, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.5, COLOR_EMERALD, 1, cv2.LINE_AA)
+        hud_title = "YOLOX+CNN SENSOR FUSION" if self.use_yolox_cnn else "YOLOv11 SENSOR FUSION"
+        cv2.putText(img, hud_title, (20, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.5, COLOR_EMERALD, 1, cv2.LINE_AA)
         cv2.line(img, (20, 38), (hud_x + hud_w - 10, 38), COLOR_EMERALD, 1)
 
-        if self.use_ncnn:
+        if self.use_yolox_cnn:
+            backend_name = f"YOLOX+1DCNN NCNN ({self.onnx_threads}T)"
+        elif self.use_ncnn:
             backend_name = f"NCNN (FP16-{self.onnx_threads}T)"
         elif self.use_onnx:
             backend_name = f"ONNX (CPU-{self.onnx_threads}T)"

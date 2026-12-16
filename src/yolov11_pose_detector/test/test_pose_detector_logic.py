@@ -5,6 +5,11 @@ import numpy as np
 from cv_bridge import CvBridge
 from sensor_msgs.msg import Image
 from yolov11_pose_detector.pose_detector_node import YoloV11PoseDetectorNode
+from yolov11_pose_detector.yolox_wave_engine import (
+    CrowdPersonWaveTracker,
+    Wave1DCNNNumpy,
+    resolve_model_file,
+)
 
 
 class MockPoseDetectorNode(YoloV11PoseDetectorNode):
@@ -16,6 +21,7 @@ class MockPoseDetectorNode(YoloV11PoseDetectorNode):
         self.f_y = 550.0
         self.kp_conf_threshold = 0.5
         self.person_shoulder_width = 0.38
+        self.person_avg_width = 0.48
         self.safety_distance = 1.4
         self.camera_laser_yaw_offset = 0.0
         self.arm_raise_head_margin = 0.15
@@ -220,5 +226,51 @@ def test_decode_image_msg_jpeg_mislabeled_yuv422_and_rgb8(node):
     decoded_rgb = node._decode_image_msg(msg_rgb)
     assert decoded_rgb is not None
     assert np.array_equal(decoded_rgb[16, 16], [0, 0, 255])
+
+
+def test_yolox_cnn_selection_and_box_tracking(node):
+    """Verifies multi-person selection for YOLOX+CNN detections and low-width bbox guard."""
+    dets = [
+        {'box': (50, 80, 170, 400), 'score': 0.15, 'tid': 1, 'waving': False, 'stage': 0},
+        {'box': (260, 80, 380, 400), 'score': 0.85, 'tid': 2, 'waving': True, 'stage': 1},
+    ]
+    target_idx, target_det, is_waving = node._select_target_person(dets)
+    assert target_idx == 1
+    assert is_waving is True
+    assert target_det['tid'] == 2
+
+    # Tiny bbox width <= 5.0 returns None safely
+    assert node._process_person_tracking_from_box((10, 10, 14, 100)) is None
+
+
+def test_wave_1dcnn_and_crowd_tracker():
+    """Verifies Wave1DCNNNumpy loads packaged weights and CrowdPersonWaveTracker detects side-to-side wave."""
+    npz_path = resolve_model_file(
+        'wave_1dcnn.npz', workspace_dir='/home/rctrobot/radxa_amr_v1'
+    )
+    assert npz_path, "wave_1dcnn.npz not found"
+    clf = Wave1DCNNNumpy(npz_path)
+
+    # Stationary low-hand sequence should have low probability and not trigger wave
+    tracker_idle = CrowdPersonWaveTracker(clf)
+    p_box = (0.35, 0.15, 0.65, 0.90)
+    for _ in range(15):
+        h_box = (0.48, 0.55, 0.53, 0.65)
+        res, _, _ = tracker_idle.update([p_box], [h_box])
+    assert len(res) == 1
+    assert res[0]['waving'] is False
+
+    # High raised hand waving left-right over 15 frames should trigger wave
+    tracker_wave = CrowdPersonWaveTracker(clf)
+    offsets = [0.08 * np.sin(i * 1.4) for i in range(16)]
+    triggered = False
+    for dx in offsets:
+        h_x = 0.50 + dx
+        h_box = (h_x - 0.04, 0.16, h_x + 0.04, 0.28)
+        res, _, _ = tracker_wave.update([p_box], [h_box])
+        if res and res[0]['waving']:
+            triggered = True
+    assert triggered is True
+
 
 
