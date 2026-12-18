@@ -1,6 +1,6 @@
-# Hướng Dẫn Cài Đặt Môi Trường ROS 2 Jazzy Trên BPI-CM4-IO (bananapicm4io)
+# Hướng Dẫn Cài Đặt Môi Trường ROS 2 Jazzy Trên Radxa Dragon Q6A
 
-Tài liệu này tổng hợp toàn bộ các bước thiết lập, cài đặt dependencies và build workspace sau khi clone repository `radxa_amr_v1` về bo mạch Banana Pi BPI-CM4-IO (Armbian 24.04 Noble / ROS 2 Jazzy Jalisco).
+Tài liệu này tổng hợp toàn bộ các bước thiết lập, cài đặt dependencies và build workspace sau khi clone repository `radxa_amr_v1` về bo mạch Radxa Dragon Q6A (Ubuntu 24.04 Noble / ROS 2 Jazzy Jalisco).
 
 ---
 
@@ -153,7 +153,7 @@ source ~/.bashrc
 ```
 
 ### 6.2. Cài đặt Udev Rules & Phân quyền Serial / Camera
-Chạy script tạo symlink cố định (`/dev/robot_esp32`, `/dev/robot_lidar`, `/dev/rplidar`) và tự động thêm user `rctrobot` vào group `dialout`, `video`:
+Chạy script tạo symlink cố định (`/dev/robot_esp32`, `/dev/robot_lidar`, `/dev/rplidar`) và tự động thêm user `radxa` vào group `dialout`, `video`:
 ```bash
 ~/radxa_amr_v1/scripts/create_robot_udev_rules.sh
 ```
@@ -170,7 +170,7 @@ Chạy script cài đặt dịch vụ tự động cho Single-Board:
 Script sẽ tự động thực hiện:
 1. Đăng ký và chạy `robot_agent.service`: Daemon HTTP tại `http://127.0.0.1:5001` nhận lệnh điều khiển từ Web Gateway (`radxa_llm_web_v1`).
 2. Đăng ký `robot_bringup.service`: Stack khởi động headless cho toàn bộ phần cứng, SLAM, Nav2 và YOLO.
-3. Tạo quyền `NOPASSWD` trong `/etc/sudoers.d/rctrobot-robot-services` để `robot_agent.service` có thể `start/stop/restart` dịch vụ `robot_bringup.service` mà không bị treo chờ mật khẩu.
+3. Tạo quyền `NOPASSWD` trong `/etc/sudoers.d/radxa-robot-services` để `robot_agent.service` có thể `start/stop/restart` dịch vụ `robot_bringup.service` mà không bị treo chờ mật khẩu.
 
 ---
 

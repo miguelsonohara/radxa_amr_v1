@@ -27,4 +27,7 @@ __pycache__/
 *.txt
 *.gv
 *.pdf
+scripts/runner.sh
+src/micro_ros_msgs/
+src/micro-ROS-Agent/
 

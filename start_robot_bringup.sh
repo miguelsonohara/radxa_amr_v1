@@ -4,17 +4,26 @@
 # Does not start RViz — visualize from a remote PC.
 # Do not use `set -u`: /opt/ros/jazzy/setup.bash references unset AMENT_* vars.
 
-export HOME=/home/rctrobot
-export USER=rctrobot
-cd "$HOME/radxa_amr_v1"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export USER="${USER:-$(id -un)}"
+export HOME="${HOME:-/home/${USER}}"
+cd "$SCRIPT_DIR"
 
 # Match interactive shell ROS networking (Single-board local loopback + SHM)
 source /opt/ros/jazzy/setup.bash
-source "$HOME/radxa_amr_v1/install/setup.bash"
+source "$SCRIPT_DIR/install/setup.bash"
 export ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET
 export ROS_DOMAIN_ID=0
 unset ROS_LOCALHOST_ONLY
 unset ROS_STATIC_PEERS
+
+# Prevent OpenMP/OpenBLAS/OpenCV thread contention on ARM SBC
+export OMP_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+export VECLIB_MAXIMUM_THREADS=1
+export NUMEXPR_NUM_THREADS=1
+export OPENCV_FFMPEG_THREADS=1
 
 # ------------------------------------------------------------------------------
 # 1. Dynamic Device Path Discovery
@@ -47,8 +56,10 @@ vid_in() {
 
 find_esp32_dev() {
     local exclude="${1:-}"
-    # 1. Persistent udev symlink
-    if dev_usable "/dev/robot_esp32" "$exclude"; then echo "/dev/robot_esp32"; return 0; fi
+    # 1. Persistent udev symlinks
+    for symlink in "/dev/robot_esp32" "/dev/esp32_serial"; do
+        if dev_usable "$symlink" "$exclude"; then echo "$symlink"; return 0; fi
+    done
     # 2. Match by-id prefix (anchored to usb-1a86_ so hex serials containing '1a86' on other devices never match)
     for dev in /dev/serial/by-id/usb-1a86_* /dev/serial/by-id/usb-wch* /dev/serial/by-id/usb-Espressif_* /dev/serial/by-id/*Single_Serial*; do
         if dev_usable "$dev" "$exclude" && ! vid_in "$(get_udev_vid "$dev")" $LIDAR_VIDS; then
@@ -72,23 +83,27 @@ find_esp32_dev() {
 
 find_lidar_dev() {
     local exclude="${1:-}"
-    # 1. Persistent udev symlinks
+    # 1. Persistent USB udev symlinks (only exist if a USB LiDAR is plugged in)
     for symlink in "/dev/robot_lidar" "/dev/rplidar"; do
         if dev_usable "$symlink" "$exclude"; then echo "$symlink"; return 0; fi
     done
-    # 2. Match by-id wildcards for Silicon Labs CP210x (used by RPLidar & HCLiDAR)
+    # 2. Match by-id wildcards for Silicon Labs CP210x (USB LiDAR)
     for dev in /dev/serial/by-id/usb-Silicon_Labs_* /dev/serial/by-id/*CP210* /dev/serial/by-id/*RPLIDAR* /dev/serial/by-id/*rplidar*; do
         if dev_usable "$dev" "$exclude" && ! vid_in "$(get_udev_vid "$dev")" $ESP32_VIDS; then
             echo "$dev"; return 0
         fi
     done
-    # 3. Any ttyUSB* whose vendor ID is Silicon Labs
+    # 3. Radxa Dragon Q6A 40-pin GPIO header UART (qcom_geni_uart -> /dev/ttyHS*; excludes /dev/ttyMSM0 console)
+    for tty_hw in /dev/ttyHS*; do
+        if dev_usable "$tty_hw" "$exclude"; then echo "$tty_hw"; return 0; fi
+    done
+    # 4. Any ttyUSB* whose vendor ID is Silicon Labs
     for dev in /dev/ttyUSB*; do
         if dev_usable "$dev" "$exclude" && vid_in "$(get_udev_vid "$dev")" $LIDAR_VIDS; then
             echo "$dev"; return 0
         fi
     done
-    # 4. Fallback: any ttyUSB* that is NOT an ESP32 bridge (never steal the ESP32 port)
+    # 5. Fallback: any ttyUSB* that is NOT an ESP32 bridge (never steal the ESP32 port)
     for dev in /dev/ttyUSB*; do
         if dev_usable "$dev" "$exclude" && ! vid_in "$(get_udev_vid "$dev")" $ESP32_VIDS; then
             echo "$dev"; return 0
@@ -120,7 +135,7 @@ wait_for_esp32() {
 wait_for_lidar() {
     local timeout_s="${1:-30}"
     local elapsed=0
-    echo "[bringup] Searching dynamically for LiDAR (CP210x/10c4, RPLidar, Silicon Labs)..."
+    echo "[bringup] Searching dynamically for LiDAR (Header UART /dev/ttyHS*, CP210x/10c4, ttyUSB)..."
     while [ "$elapsed" -lt "$timeout_s" ]; do
         local dev
         dev=$(find_lidar_dev "$ESP32_DEV")
@@ -132,7 +147,11 @@ wait_for_lidar() {
         sleep 1
         elapsed=$((elapsed + 1))
     done
-    LIDAR_DEV="${LIDAR_DEV:-/dev/ttyUSB0}"
+    if [ -e "/dev/ttyHS0" ]; then
+        LIDAR_DEV="${LIDAR_DEV:-/dev/ttyHS0}"
+    else
+        LIDAR_DEV="${LIDAR_DEV:-/dev/ttyUSB0}"
+    fi
     echo "[bringup] WARNING: LiDAR not detected after ${timeout_s}s — defaulting to: $LIDAR_DEV"
     return 1
 }
@@ -150,7 +169,7 @@ find_camera_dev() {
         echo "/dev/my_camera"; return 0
     fi
     for dev in /dev/v4l/by-id/*-index0; do
-        if [ -e "$dev" ]; then echo "$dev"; return 0; fi
+        if is_usb_capture_cam "$dev"; then echo "$dev"; return 0; fi
     done
     for dev in /dev/video*; do
         if is_usb_capture_cam "$dev"; then echo "$dev"; return 0; fi
@@ -205,12 +224,6 @@ wait_for_esp32 30
 wait_for_lidar 30
 wait_for_camera 3
 
-# Reset ESP32 via DTR/RTS toggle to guarantee clean micro-ROS handshake with accurate host time
-if [ -e "$ESP32_DEV" ]; then
-    echo "[bringup] Pulsing DTR/RTS to restart ESP32 for fresh time sync..."
-    python3 -c "import serial, time; s=serial.Serial('$ESP32_DEV', 921600); s.dtr=False; s.rts=True; time.sleep(0.1); s.dtr=True; s.rts=False; time.sleep(0.3); s.close()" 2>/dev/null || true
-fi
-
 # ------------------------------------------------------------------------------
 # 3. Launch Main Robot Bringup Stack
 # ------------------------------------------------------------------------------
@@ -221,6 +234,13 @@ ros2 launch receptionist_robot_bringup bringup.launch.py \
     enable_camera:="$ENABLE_CAMERA" \
     use_sim_time:=false &
 LAUNCH_PID=$!
+
+cleanup() {
+    echo "[bringup] shutting down..."
+    kill -TERM "$LAUNCH_PID" 2>/dev/null || true
+    wait "$LAUNCH_PID" 2>/dev/null || true
+}
+trap cleanup SIGTERM SIGINT
 
 echo "[bringup] waiting for ESP32 /odom before confirming Nav2..."
 elapsed=0

@@ -3,7 +3,7 @@ name: radxa-amr-core
 description: >-
   Operational workflows, build procedures, hardware bringup, ROS 2 navigation, LiDAR SLAM,
   ESP32 micro-ROS interfacing, and REST daemon control runbook for the Receptionist Robot Motion
-  Core workspace (radxa_amr_v1) running on the Banana Pi CM4 IO (BPI-CM4-IO / bananapicm4io) single-board computer.
+  Core workspace (radxa_amr_v1) running on the Radxa Dragon Q6A single-board computer.
   Use this skill whenever building, launching, configuring, testing, or debugging the robot navigation,
   SLAM mapping, sensors, micro-ROS motor controller, or robot core daemon.
 ---
@@ -24,7 +24,8 @@ This skill documents actionable operational procedures for developing, building,
 > 2. **Chấp thuận 1 lần duy nhất (Single Approval):**
 >    - **KHÔNG** gọi nhiều lệnh `run_command` rời rạc liên tiếp bắt người dùng phải bấm xác nhận (Accept) nhiều lần.
 >    - Toàn bộ chuỗi lệnh cần chạy hoặc code kiểm thử phải được viết sẵn vào file runner cố định.
->    - Sau đó chỉ gọi `run_command` chạy file runner đó **đúng 1 lần duy nhất** (ví dụ: `bash /home/rctrobot/radxa_amr_v1/scripts/runner.sh`).
+>    - Sau đó chỉ gọi `run_command` chạy file runner đó **đúng 1 lần duy nhất** (ví dụ: `bash /home/radxa/radxa_amr_v1/scripts/runner.sh`).
+>    - Nếu `run_command` lỗi do working directory của phiên không tồn tại (ví dụ `/home/radxa/receptionist_robot_ws`), chạy qua `run_workflow` với `Cwd="/home/radxa/radxa_amr_v1"` và `ScriptPath="/home/radxa/radxa_amr_v1/scripts/runner.py"` (gọi `runner.sh`, không dùng inline `Script`).
 > 3. **Lợi ích:** Người dùng chỉ cần xem qua diff của file runner quen thuộc và bấm **Accept 1 lần** là toàn bộ chuỗi tác vụ / kiểm thử được thực thi xong, tránh làm rác thư mục dự án và tiết kiệm tối đa thời gian.
 
 ---
@@ -46,7 +47,7 @@ source ~/radxa_amr_v1/install/setup.bash
 ```
 
 ### 1.3. Environment Variables (Single-Board Architecture)
-On the BPI-CM4-IO single-board setup, all inter-workspace communication runs via **Shared Memory (SHM)** and loopback:
+On the Radxa Dragon Q6A single-board setup, all inter-workspace communication runs via **Shared Memory (SHM)** and loopback:
 ```bash
 export ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET
 export ROS_DOMAIN_ID=0
@@ -104,7 +105,7 @@ ls -la /dev/video* 2>/dev/null
 ```
 
 ### 3.2. Serial Permissions
-Ensure user `rctrobot` has dialout and video permissions:
+Ensure user `radxa` has dialout and video permissions:
 ```bash
 sudo usermod -a -G dialout,video $USER
 ```
@@ -118,7 +119,7 @@ sudo usermod -a -G dialout,video $USER
 
 ## 4. REST Control Daemon API (`127.0.0.1:5001`)
 
-The daemon at [scripts/robot_agent.py](file:///home/rctrobot/radxa_amr_v1/scripts/robot_agent.py) accepts HTTP requests:
+The daemon at [scripts/robot_agent.py](file:///home/radxa/radxa_amr_v1/scripts/robot_agent.py) accepts HTTP requests:
 
 ### 4.1. Check Status
 ```bash
@@ -129,7 +130,7 @@ Response:
 {
   "mode": "localization",
   "home_pose": [0.0, 0.0, 0.0],
-  "current_map": "/home/rctrobot/radxa_amr_v1/map/demo_map1",
+  "current_map": "/home/radxa/radxa_amr_v1/map/demo_map1",
   "current_map_name": "demo_map1",
   "last_saved_map": "demo_map1",
   "slam_active": true,

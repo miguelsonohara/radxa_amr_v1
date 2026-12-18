@@ -19,7 +19,8 @@ from ament_index_python.packages import get_package_share_directory
 
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
-from launch.substitutions import LaunchConfiguration
+from launch.conditions import IfCondition
+from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
 
 ESP32_VIDS = ('1a86', '303a')   # QinHeng CH34x bridge / Espressif native USB
@@ -48,8 +49,9 @@ def _usable(dev, exclude):
 
 def find_esp32_device(exclude=None):
     """Dynamically detects ESP32-S3 serial port across board swaps (never returns the LiDAR port)."""
-    if _usable('/dev/robot_esp32', exclude):
-        return '/dev/robot_esp32'
+    for symlink in ['/dev/robot_esp32', '/dev/esp32_serial']:
+        if _usable(symlink, exclude):
+            return symlink
     # Anchor to usb-1a86_ prefix and verify VID so a LiDAR serial containing '1a86' in its hex UUID never matches
     for pat in ['/dev/serial/by-id/usb-1a86_*', '/dev/serial/by-id/usb-wch*', '/dev/serial/by-id/usb-Espressif_*', '/dev/serial/by-id/*Single_Serial*']:
         for dev in sorted(glob.glob(pat)):
@@ -66,7 +68,7 @@ def find_esp32_device(exclude=None):
 
 
 def find_lidar_device(exclude=None):
-    """Dynamically detects LiDAR serial port across sensor swaps (never returns the ESP32 port)."""
+    """Dynamically detects LiDAR serial port across header UART and USB swaps (never returns ESP32 or debug console)."""
     for symlink in ['/dev/robot_lidar', '/dev/rplidar']:
         if _usable(symlink, exclude):
             return symlink
@@ -74,6 +76,9 @@ def find_lidar_device(exclude=None):
         for dev in sorted(glob.glob(pat)):
             if _usable(dev, exclude) and _usb_vid(dev) not in ESP32_VIDS:
                 return dev
+    for tty_hw in sorted(glob.glob('/dev/ttyHS*')):
+        if _usable(tty_hw, exclude):
+            return tty_hw
     candidates = sorted(glob.glob('/dev/ttyUSB*'))
     for dev in candidates:
         if _usable(dev, exclude) and _usb_vid(dev) in LIDAR_VIDS:
@@ -81,7 +86,7 @@ def find_lidar_device(exclude=None):
     for dev in candidates:
         if _usable(dev, exclude) and _usb_vid(dev) not in ESP32_VIDS:
             return dev
-    return '/dev/ttyUSB0'
+    return '/dev/ttyHS0' if os.path.exists('/dev/ttyHS0') else '/dev/ttyUSB0'
 
 
 def generate_launch_description():
@@ -120,21 +125,28 @@ def generate_launch_description():
         description='Serial port for the LiDAR sensor (auto-detected)'
     )
 
+    declare_lidar_type = DeclareLaunchArgument(
+        'lidar_type',
+        default_value='hclidar',
+        description='LiDAR driver: hclidar (default) or rplidar'
+    )
+
     declare_lidar_baudrate = DeclareLaunchArgument(
         'lidar_baudrate',
-        default_value='460800',
-        description='Baudrate for RPLidar'
+        default_value='115200',
+        description='Baudrate for HCLiDAR (115200) or RPLidar (460800)'
     )
-    # declare_lidar_baudrate = DeclareLaunchArgument(
-    #     'lidar_baudrate',
-    #     default_value='115200',
-    #     description='Baudrate for HCLiDAR'
-    # )
 
     declare_lidar_model = DeclareLaunchArgument(
         'lidar_model',
-        default_value='X2M',
-        description='Model of the HCLiDAR sensor (e.g. X1, X2M)'
+        default_value='X2E',
+        description='Model of the HCLiDAR sensor (X2E for 3kHz Camsense X2/X2M, or X1/X2M)'
+    )
+
+    declare_lidar_range_min = DeclareLaunchArgument(
+        'lidar_range_min',
+        default_value='0.36',
+        description='Minimum range (m) for LiDAR to ignore chassis self-reflections inside robot_radius'
     )
 
     # 3. Node Declarations
@@ -146,10 +158,27 @@ def generate_launch_description():
         output='screen'
     )
 
-    lidar_node = Node(
+    hclidar_node = Node(
+        package='hclidar_driver_ros2',
+        executable='hclidar_driver_ros2_node',
+        name='hclidar_driver_ros2_node',
+        condition=IfCondition(PythonExpression(["'", LaunchConfiguration('lidar_type'), "' == 'hclidar'"])),
+        parameters=[{
+            'port': LaunchConfiguration('lidar_port'),
+            'baudrate': LaunchConfiguration('lidar_baudrate'),
+            'lidar_model': LaunchConfiguration('lidar_model'),
+            'frame_id': 'laser',
+            'range_min': LaunchConfiguration('lidar_range_min'),
+            'range_max': 8.0
+        }],
+        output='screen'
+    )
+
+    rplidar_node = Node(
         package='sllidar_ros2',
         executable='sllidar_node',
         name='sllidar_node',
+        condition=IfCondition(PythonExpression(["'", LaunchConfiguration('lidar_type'), "' == 'rplidar'"])),
         parameters=[{
             'channel_type': 'serial',
             'serial_port': LaunchConfiguration('lidar_port'),
@@ -160,19 +189,6 @@ def generate_launch_description():
         }],
         output='screen'
     )
-
-    # lidar_node = Node(
-    #     package='hclidar_driver_ros2',
-    #     executable='hclidar_driver_ros2_node',
-    #     name='hclidar_driver_ros2_node',
-    #     parameters=[{
-    #         'port': LaunchConfiguration('lidar_port'),
-    #         'baudrate': LaunchConfiguration('lidar_baudrate'),
-    #         'lidar_model': LaunchConfiguration('lidar_model'),
-    #         'frame_id': 'laser',
-    #     }],
-    #     output='screen'
-    # )
 
     robot_state_publisher_node = Node(
         package='robot_state_publisher',
@@ -191,12 +207,15 @@ def generate_launch_description():
     ld.add_action(declare_use_sim_time)
     ld.add_action(declare_serial_port)
     ld.add_action(declare_serial_baudrate)
+    ld.add_action(declare_lidar_type)
     ld.add_action(declare_lidar_port)
     ld.add_action(declare_lidar_baudrate)
     ld.add_action(declare_lidar_model)
+    ld.add_action(declare_lidar_range_min)
     
     ld.add_action(micro_ros_agent_node)
-    ld.add_action(lidar_node)
+    ld.add_action(hclidar_node)
+    ld.add_action(rplidar_node)
     ld.add_action(robot_state_publisher_node)
 
     return ld

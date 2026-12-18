@@ -5,10 +5,14 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-User=rctrobot
-Group=rctrobot
-WorkingDirectory=/home/rctrobot/radxa_amr_v1
-ExecStart=/usr/bin/python3 /home/rctrobot/radxa_amr_v1/scripts/robot_agent.py
+User=radxa
+Group=radxa
+WorkingDirectory=/home/radxa/radxa_amr_v1
+Environment="HOME=/home/radxa"
+Environment="USER=radxa"
+Environment="ROS_DOMAIN_ID=0"
+Environment="ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET"
+ExecStart=/bin/bash -c "source /opt/ros/jazzy/setup.bash && [ -f /home/radxa/radxa_amr_v1/install/setup.bash ] && source /home/radxa/radxa_amr_v1/install/setup.bash; exec /usr/bin/python3 /home/radxa/radxa_amr_v1/scripts/robot_agent.py"
 Restart=always
 RestartSec=3
 KillMode=mixed

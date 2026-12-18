@@ -23,7 +23,7 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, TimerAction
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration
+from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
 
 ESP32_VIDS = ('1a86', '303a')   # QinHeng CH34x bridge / Espressif native USB
@@ -52,8 +52,9 @@ def _usable(dev, exclude):
 
 def find_esp32_device(exclude=None):
     """Dynamically detects ESP32-S3 serial port across board swaps (never returns the LiDAR port)."""
-    if _usable('/dev/robot_esp32', exclude):
-        return '/dev/robot_esp32'
+    for symlink in ['/dev/robot_esp32', '/dev/esp32_serial']:
+        if _usable(symlink, exclude):
+            return symlink
     # Anchor to usb-1a86_ prefix and verify VID so a LiDAR serial containing '1a86' in its hex UUID never matches
     for pat in ['/dev/serial/by-id/usb-1a86_*', '/dev/serial/by-id/usb-wch*', '/dev/serial/by-id/usb-Espressif_*', '/dev/serial/by-id/*Single_Serial*']:
         for dev in sorted(glob.glob(pat)):
@@ -70,7 +71,8 @@ def find_esp32_device(exclude=None):
 
 
 def find_lidar_device(exclude=None):
-    """Dynamically detects LiDAR serial port across sensor swaps (never returns the ESP32 port)."""
+    """Dynamically detects LiDAR serial port across header UART and USB swaps (never returns ESP32 or debug console)."""
+    # 1. Explicit USB LiDAR symlinks & Silicon Labs / RPLIDAR by-id (only present if USB LiDAR is plugged in)
     for symlink in ['/dev/robot_lidar', '/dev/rplidar']:
         if _usable(symlink, exclude):
             return symlink
@@ -78,6 +80,11 @@ def find_lidar_device(exclude=None):
         for dev in sorted(glob.glob(pat)):
             if _usable(dev, exclude) and _usb_vid(dev) not in ESP32_VIDS:
                 return dev
+    # 2. Radxa Dragon Q6A 40-pin GPIO header UART (qcom_geni_uart -> /dev/ttyHS*; excludes /dev/ttyMSM0 console)
+    for tty_hw in sorted(glob.glob('/dev/ttyHS*')):
+        if _usable(tty_hw, exclude):
+            return tty_hw
+    # 3. Fallback: USB UART bridges not claimed by ESP32
     candidates = sorted(glob.glob('/dev/ttyUSB*'))
     for dev in candidates:
         if _usable(dev, exclude) and _usb_vid(dev) in LIDAR_VIDS:
@@ -85,11 +92,11 @@ def find_lidar_device(exclude=None):
     for dev in candidates:
         if _usable(dev, exclude) and _usb_vid(dev) not in ESP32_VIDS:
             return dev
-    return '/dev/ttyUSB0'
+    return '/dev/ttyHS0' if os.path.exists('/dev/ttyHS0') else '/dev/ttyUSB0'
 
 
 def _is_usb_capture_cam(dev):
-    """True only for real USB V4L2 capture cameras (skips Amlogic meson-vdec /dev/video0)."""
+    """True only for real USB V4L2 capture cameras (skips platform codecs like Qualcomm Iris or meson-vdec)."""
     if not os.path.exists(dev):
         return False
     try:
@@ -105,7 +112,7 @@ def find_camera_device():
     if _is_usb_capture_cam('/dev/my_camera'):
         return '/dev/my_camera', True
     for dev in sorted(glob.glob('/dev/v4l/by-id/*-index0')):
-        if os.path.exists(dev):
+        if _is_usb_capture_cam(dev):
             return dev, True
     for dev in sorted(glob.glob('/dev/video*')):
         if _is_usb_capture_cam(dev):
@@ -174,11 +181,17 @@ def generate_launch_description():
         description='Serial port for the LiDAR sensor (auto-detected)'
     )
 
-    # Lidar Baudrate: Speed of communication with LiDAR (460800 for RPLidar C1).
+    declare_lidar_type = DeclareLaunchArgument(
+        'lidar_type',
+        default_value='hclidar',
+        description='LiDAR driver to launch: hclidar (default, header UART / USB) or rplidar'
+    )
+
+    # Lidar Baudrate: Speed of communication with LiDAR (115200 for HCLiDAR X2M/X2E, 460800 for RPLidar C1).
     declare_lidar_baudrate = DeclareLaunchArgument(
         'lidar_baudrate',
-        default_value='460800',
-        description='Baudrate for RPLidar C1 (460800)'
+        default_value='115200',
+        description='Baudrate for HCLiDAR (115200) or RPLidar (460800)'
     )
 
     declare_scan_mode = DeclareLaunchArgument(
@@ -189,8 +202,14 @@ def generate_launch_description():
 
     declare_lidar_model = DeclareLaunchArgument(
         'lidar_model',
-        default_value='X2M',
-        description='Model of the HCLiDAR sensor (e.g. X1, X2M)'
+        default_value='X2E',
+        description='Model of the HCLiDAR sensor (X2E for 3kHz Camsense X2/X2M, or X1/X2M)'
+    )
+
+    declare_lidar_range_min = DeclareLaunchArgument(
+        'lidar_range_min',
+        default_value='0.20',
+        description='Minimum range (m) for LiDAR to ignore chassis self-reflections'
     )
 
     declare_camera_device = DeclareLaunchArgument(
@@ -232,11 +251,29 @@ def generate_launch_description():
         output='screen'
     )
 
-    # B. Lidar Node (sllidar_ros2 configured for RPLidar C1)
-    lidar_node = Node(
+    # B. Lidar Node: HCLiDAR Driver (Default: X2E / X2M / X1 via header UART or USB)
+    hclidar_node = Node(
+        package='hclidar_driver_ros2',
+        executable='hclidar_driver_ros2_node',
+        name='hclidar_driver_ros2_node',
+        condition=IfCondition(PythonExpression(["'", LaunchConfiguration('lidar_type'), "' == 'hclidar'"])),
+        parameters=[{
+            'port': LaunchConfiguration('lidar_port'),
+            'baudrate': LaunchConfiguration('lidar_baudrate'),
+            'lidar_model': LaunchConfiguration('lidar_model'),
+            'frame_id': 'laser',  # Must match the link name in URDF
+            'range_min': LaunchConfiguration('lidar_range_min'),
+            'range_max': 8.0
+        }],
+        output='screen'
+    )
+
+    # B2. Alternative: RPLidar Node (sllidar_ros2, when lidar_type:=rplidar)
+    rplidar_node = Node(
         package='sllidar_ros2',
         executable='sllidar_node',
         name='sllidar_node',
+        condition=IfCondition(PythonExpression(["'", LaunchConfiguration('lidar_type'), "' == 'rplidar'"])),
         parameters=[{
             'channel_type': 'serial',
             'serial_port': LaunchConfiguration('lidar_port'),
@@ -245,23 +282,11 @@ def generate_launch_description():
             'inverted': False,    # True to mirror scans if mounted upside down
             'angle_compensate': True,
             'scan_mode': LaunchConfiguration('scan_mode'),
-            'range_min': 0.25,   # <--- THÊM DÒNG NÀY: Lidar tự bỏ qua các điểm < 0.25m
+            'range_min': 0.25,
             'range_max': 12.0
         }],
         output='screen'
     )
-    # lidar_node = Node(
-    #     package='hclidar_driver_ros2',
-    #     executable='hclidar_driver_ros2_node',
-    #     name='hclidar_driver_ros2_node',
-    #     parameters=[{
-    #         'port': LaunchConfiguration('lidar_port'),
-    #         'baudrate': LaunchConfiguration('lidar_baudrate'),
-    #         'lidar_model': LaunchConfiguration('lidar_model'),
-    #         'frame_id': 'laser',  # Must match the link name in URDF
-    #     }],
-    #     output='screen'
-    # )
 
     # C. Robot State Publisher Node
     # Publishes static TFs (e.g. base_link -> laser, base_link -> wheels) 
@@ -287,16 +312,27 @@ def generate_launch_description():
         remappings=[('/odometry/filtered', '/odom/filtered')]
     )
 
+    # D2. Curved Dock Detector Node (32cm rear arc perception via HCLiDAR /scan)
+    arc_dock_detector_node = Node(
+        package='arc_dock_detector',
+        executable='arc_dock_detector_node',
+        name='arc_dock_detector',
+        output='screen'
+    )
+
     # G. USB Camera Node (Auto-skipped when enable_camera:=false)
     usb_cam_node = Node(
         package='usb_cam',
         executable='usb_cam_node_exe',
         name='usb_cam',
+        respawn=True,
+        respawn_delay=2.0,
         condition=IfCondition(LaunchConfiguration('enable_camera')),
         parameters=[{
             'video_device': LaunchConfiguration('camera_device'),
             'image_width': 640,
             'image_height': 480,
+            'framerate': 10.0,
             'pixel_format': 'raw_mjpeg',
             'io_method': 'mmap'
         }],
@@ -383,15 +419,23 @@ def generate_launch_description():
         }.items()
     )
 
-    # F. Nav2 Stack
-    # Launches controller, planner, behavior server, smoother, collision monitor, 
-    # and waypoint follower. It excludes localization (AMCL) since SLAM is active.
-    # Uses our custom parameter file.
+    # F. Nav2 Stack (Composed inside a single isolated container for ARM zero-copy IPC)
+    nav2_container_node = Node(
+        name='nav2_container',
+        package='rclcpp_components',
+        executable='component_container_isolated',
+        parameters=[nav2_params_path, {'autostart': True}],
+        remappings=[('/tf', 'tf'), ('/tf_static', 'tf_static')],
+        output='screen',
+    )
+
     nav2_navigation_launch = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(nav2_launch_path),
         launch_arguments={
             'params_file': nav2_params_path,
             'use_sim_time': LaunchConfiguration('use_sim_time'),
+            'use_composition': 'True',
+            'container_name': 'nav2_container',
             'autostart': 'true'
         }.items()
     )
@@ -405,10 +449,12 @@ def generate_launch_description():
     ld.add_action(declare_use_sim_time)
     ld.add_action(declare_serial_port)
     ld.add_action(declare_serial_baudrate)
+    ld.add_action(declare_lidar_type)
     ld.add_action(declare_lidar_port)
     ld.add_action(declare_lidar_baudrate)
     ld.add_action(declare_scan_mode)
     ld.add_action(declare_lidar_model)
+    ld.add_action(declare_lidar_range_min)
     ld.add_action(declare_camera_device)
     ld.add_action(declare_enable_camera)
     ld.add_action(declare_enable_keepout)
@@ -416,9 +462,11 @@ def generate_launch_description():
     
     # Add Core Driver & Hardware Nodes Immediately
     ld.add_action(micro_ros_agent_node)
-    ld.add_action(lidar_node)
+    ld.add_action(hclidar_node)
+    ld.add_action(rplidar_node)
     ld.add_action(robot_state_publisher_node)
     ld.add_action(robot_localization_node)
+    ld.add_action(arc_dock_detector_node)
     ld.add_action(usb_cam_node)
     ld.add_action(filter_mask_server_node)
     ld.add_action(costmap_filter_info_server_node)
@@ -431,6 +479,7 @@ def generate_launch_description():
         period=4.0,
         actions=[
             yolo_pose_node,
+            nav2_container_node,
             nav2_navigation_launch
         ]
     )

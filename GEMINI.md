@@ -1,12 +1,24 @@
 # Receptionist Robot Workspace Overview (GEMINI.md)
 
-Welcome to the **Receptionist Robot** project workspace. This workspace contains the ROS 2 Jazzy host packages (running on the Single-Board **Banana Pi BPI-CM4-IO / bananapicm4io**) and is integrated with low-level ESP32-S3 motor control firmware.
+Welcome to the **Receptionist Robot** project workspace. This workspace contains the ROS 2 Jazzy host packages (running on the Single-Board **Radxa Dragon Q6A** / QCS6490) and is integrated with low-level ESP32-S3 motor control firmware.
+
+---
+
+## 0. AI Agent Rules (Runner Protocol & Safety)
+
+> [!IMPORTANT]
+> **Quy tắc bắt buộc khi AI Agent chạy lệnh bash, build hoặc kiểm thử:**
+> 1. **Dùng file runner cố định (`scripts/runner.sh` / `scripts/runner.py`):** Ghi toàn bộ chuỗi lệnh cần chạy vào `/home/radxa/radxa_amr_v1/scripts/runner.sh` (hoặc `/home/radxa/radxa_amr_v1/scripts/runner.py`), **KHÔNG** tạo file tạm rồi xóa và **KHÔNG** gọi nhiều lệnh `run_command` rời rạc bắt người dùng Accept nhiều lần.
+> 2. **Chấp thuận 1 lần duy nhất (Single Approval):**
+>    - Mặc định gọi `run_command` đúng 1 lần: `bash /home/radxa/radxa_amr_v1/scripts/runner.sh`.
+>    - Nếu `run_command` thất bại do `Command Working Directory` của phiên chat không tồn tại (ví dụ trỏ tới `/home/radxa/receptionist_robot_ws`), dùng `run_workflow` với `Cwd="/home/radxa/radxa_amr_v1"` và `ScriptPath="/home/radxa/radxa_amr_v1/scripts/runner.py"` (file `runner.py` gọi `scripts/runner.sh`, không dùng `Script` inline).
+> 3. **Thay đổi code:** Khi sửa code/config theo yêu cầu người dùng, giữ/comment phần cũ thay vì xóa hẳn (trừ khi được yêu cầu xóa).
 
 ---
 
 ## 1. System Architecture (Single-Board All-In-One)
 
-The robot employs an **All-In-One Single-Board architecture** on the Banana Pi BPI-CM4-IO (`bananapicm4io` - Armbian 24.04 noble, ROS 2 Jazzy, user `rctrobot`):
+The robot employs an **All-In-One Single-Board architecture** on the Radxa Dragon Q6A (Ubuntu 24.04 noble, ROS 2 Jazzy, user `radxa`):
 1. **Robot Motion & Navigation Core (`radxa_amr_v1`):** Runs ROS 2 Jazzy, handles SLAM mapping (SLAM Toolbox), path planning (Nav2), LiDAR scanning (HCLiDAR / Camsense or RPLidar), safety monitoring (Collision Monitor), and computer vision (YOLOv11 Pose).
 2. **Web Kiosk & Gateway (`radxa_llm_web_v1`):** Runs on the same board, providing local Kiosk UI, Web Mobile Admin Controller, WebSocket handling, and CCCD/NFC reader.
 3. **Local Inter-Process Communication (No Ethernet required):**
@@ -16,7 +28,7 @@ The robot employs an **All-In-One Single-Board architecture** on the Banana Pi B
 
 ```mermaid
 graph TD
-    subgraph BPI-CM4-IO [Single-Board BPI-CM4-IO - Host Linux & ROS 2 Jazzy]
+    subgraph RadxaQ6A [Single-Board Radxa Dragon Q6A - Host Linux & ROS 2 Jazzy]
         subgraph WebStack [Workspace: radxa_llm_web_v1]
             WebUI[Web Kiosk & Mobile Admin]
             WebGateway[wifi_manager_node :5000]
@@ -82,7 +94,7 @@ graph TD
 
 ### 📂 `receptionist_robot_bringup`
 Contains the launch infrastructure and central configuration files:
-* **`launch/bringup.launch.py`:** Main entrypoint that starts the micro-ROS agent, LiDAR driver, Robot State Publisher, SLAM Toolbox (mapping or localization mode), and Nav2.
+* **`launch/bringup.launch.py`:** Main entrypoint that starts the micro-ROS agent, LiDAR driver (`hclidar_driver_ros2` by default, or `sllidar_ros2` via `lidar_type:=rplidar`), Robot State Publisher, EKF, `arc_dock_detector`, SLAM Toolbox, and Nav2 (`nav2_container` composition).
 * **`config/nav2_params.yaml`:** Configuration for costmaps, planner, and local controller.
   * *Global Planner:* `GridBased` (NavfnPlanner).
   * *Local Planner:* `FollowPath` (`dwb_core::DWBLocalPlanner`).
@@ -95,7 +107,7 @@ Contains physical modeling and visualization components:
 * **`rviz/receptionist_robot.rviz`:** Preconfigured RViz visualization profile.
 
 ### 📂 `hclidar_driver_ros2` & `sllidar_ros2`
-LiDAR sensor drivers configured to publish on `/scan` relative to the `laser` coordinate frame.
+LiDAR sensor drivers configured to publish on `/scan` relative to the `laser` coordinate frame. Default is `hclidar_driver_ros2` (115200 baud, model `X2E`) over Radxa Q6A 40-pin header UART (`/dev/ttyHS0`, enabled via `scripts/install_uart_overlay.sh`) with automatic fallback to USB (`/dev/ttyUSB*`).
 
 ### 📂 `yolov11_pose_detector` & `usb_cam`
 * **`usb_cam`:** V4L2 video capture node publishing to `/image_raw`.

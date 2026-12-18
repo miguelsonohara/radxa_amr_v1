@@ -18,8 +18,11 @@ sudo bash -c "cat << 'EOF' > '$UDEV_FILE'
 SUBSYSTEM==\"tty\", ATTRS{idVendor}==\"1a86\", MODE:=\"0777\", SYMLINK+=\"robot_esp32\"
 SUBSYSTEM==\"tty\", ATTRS{idVendor}==\"303a\", MODE:=\"0777\", SYMLINK+=\"robot_esp32\"
 
-# 2. LiDAR Sensor (Silicon Labs CP2102/CP2102N used by RPLidar and HCLiDAR)
+# 2. LiDAR Sensor (Silicon Labs CP2102/CP2102N used by RPLidar and USB HCLiDAR)
 SUBSYSTEM==\"tty\", ATTRS{idVendor}==\"10c4\", ATTRS{idProduct}==\"ea60\", MODE:=\"0777\", SYMLINK+=\"robot_lidar rplidar\"
+
+# 3. Radxa Dragon Q6A 40-pin Header UART (qcom_geni_uart -> /dev/ttyHS*)
+SUBSYSTEM==\"tty\", KERNEL==\"ttyHS*\", MODE:=\"0666\"
 EOF"
 
 echo "Reloading udev rules..."

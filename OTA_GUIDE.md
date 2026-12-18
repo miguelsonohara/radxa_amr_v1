@@ -7,12 +7,12 @@ Hệ thống **OTA Backend Engine** cho Receptionist Robot (`radxa_amr_v1`) cung
 ## 1. Kiến Trúc Bộ Nhớ & Dữ Liệu Bền Vững (Persistent Data)
 
 Để tránh mất mát bản đồ hoặc cấu hình khi nâng cấp phiên bản, toàn bộ dữ liệu động được lưu tại:
-* **Bản đồ SLAM (`.data`, `.posegraph`, `.yaml`, `.pgm`):** `/home/rctrobot/robot_data/maps/`
-* **Điểm Home (`home_pose.json`):** `/home/rctrobot/robot_data/home_pose.json`
-* **Bản đồ active gần nhất:** `/home/rctrobot/robot_data/last_saved_map.txt`
-* **Trạng thái phiên bản OTA:** `/home/rctrobot/ota/ota_state.json`
+* **Bản đồ SLAM (`.data`, `.posegraph`, `.yaml`, `.pgm`):** `/home/radxa/robot_data/maps/`
+* **Điểm Home (`home_pose.json`):** `/home/radxa/robot_data/home_pose.json`
+* **Bản đồ active gần nhất:** `/home/radxa/robot_data/last_saved_map.txt`
+* **Trạng thái phiên bản OTA:** `/home/radxa/ota/ota_state.json`
 
-Thư mục `/home/rctrobot/radxa_amr_v1/map` là một symlink trỏ trực tiếp sang `/home/rctrobot/robot_data/maps`, đảm bảo tương thích ngược 100% với các package ROS 2 cũ.
+Thư mục `/home/radxa/radxa_amr_v1/map` là một symlink trỏ trực tiếp sang `/home/radxa/robot_data/maps`, đảm bảo tương thích ngược 100% với các package ROS 2 cũ.
 
 ---
 
@@ -75,10 +75,10 @@ curl -X POST http://127.0.0.1:5001/api/ota/rollback
 
 ## 3. Quy Trình Vận Hành Tự Động (OTA State Machine)
 1. **CHECKING_SAFETY (5%):** Kiểm tra robot có đang di chuyển không. Nếu `/cmd_vel` > 0 hoặc đang chạy Nav2, lập tức từ chối và giữ an toàn.
-2. **DOWNLOADING (10% $\rightarrow$ 60%):** Tải file `.tar.gz` vào `/home/rctrobot/ota/staging/` theo dạng stream, liên tục cập nhật phần trăm tiến trình cho Web.
+2. **DOWNLOADING (10% $\rightarrow$ 60%):** Tải file `.tar.gz` vào `/home/radxa/ota/staging/` theo dạng stream, liên tục cập nhật phần trăm tiến trình cho Web.
 3. **VERIFYING (70%):** So khớp mã băm SHA-256 với checksum mong đợi. Nếu sai, xóa ngay file đệm và báo lỗi.
-4. **EXTRACTING (80%):** Giải nén vào `/home/rctrobot/ota/releases/amr_vX.Y.Z/`.
-5. **SWITCHING_LINK (85%):** Sử dụng atomic symlink (`mv -Tf`) trỏ bản mới, gắn kết nối bản đồ sang `/home/rctrobot/robot_data/maps`.
+4. **EXTRACTING (80%):** Giải nén vào `/home/radxa/ota/releases/amr_vX.Y.Z/`.
+5. **SWITCHING_LINK (85%):** Sử dụng atomic symlink (`mv -Tf`) trỏ bản mới, gắn kết nối bản đồ sang `/home/radxa/robot_data/maps`.
 6. **RESTARTING (90%):** Gọi `sudo systemctl restart robot_bringup.service`.
 7. **HEALTHCHECK (95%):** Watchdog lắng nghe trong tối đa 45 giây để xác nhận:
    - Dịch vụ `robot_bringup.service` ở trạng thái `active`.

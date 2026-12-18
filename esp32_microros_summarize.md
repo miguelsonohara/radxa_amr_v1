@@ -1,6 +1,6 @@
 # ESP32-S3 micro-ROS Robot Controller (Firmware Overview)
 
-This workspace contains the C/C++ firmware (using ESP-IDF v5.x) running on an ESP32-S3. It connects to the Banana Pi BPI-CM4-IO (`bananapicm4io`) host over a custom UART/USB serial transport to execute differential-drive robot commands and publish odometry/IMU feedback.
+This workspace contains the C/C++ firmware (using ESP-IDF v5.x) running on an ESP32-S3. It connects to the Radxa Dragon Q6A host over a custom UART/USB serial transport to execute differential-drive robot commands and publish odometry/IMU feedback.
 
 ---
 

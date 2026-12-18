@@ -55,8 +55,8 @@ slam_toolbox:
 
     # SLAM operation mode.
     # Options: mapping (build a map from scratch) or localization (localize in a loaded map).
-    mode: localization
-    map_file_name: /home/rctrobot/radxa_amr_v1/map/demo_map1
+    mode: mapping
+    # map_file_name: /home/radxa/radxa_amr_v1/map/demo_map1
 
     # mode: mapping
 
@@ -72,16 +72,16 @@ slam_toolbox:
     use_scan_matching: true
 
     # Use the center of gravity of the scan points instead of the sensor origin
-    # to compute transforms. Improves stability when laser is offset.
-    use_scan_barycenter: true
+    # to compute transforms. Set false for fixed rigid planar lidar to avoid
+    # scan center drift when approaching walls.
+    use_scan_barycenter: false
 
     # Minimum distance (meters) the robot must move before processing a new scan.
-    # Tuning: Set to 0.01 in localization mode so SLAM continuously corrects IMU/odom drift even when standing still.
-    minimum_travel_distance: 0.01
+    # Set to 0.15m to avoid redundant node insertion when stationary/fine-maneuvering, preventing map smearing.
+    minimum_travel_distance: 0.15
 
-    # Minimum heading change (radians) the robot must rotate before processing a new scan.
-    # Tuning: Set to 0.01 so stationary angular drift is immediately compensated by LiDAR scan matching.
-    minimum_travel_heading: 0.01
+    # Minimum heading change (radians) the robot must rotate before processing a new scan (~8.6 deg).
+    minimum_travel_heading: 0.15
 
     # If true, both distance AND heading threshold must be met to process a scan.
     # If false, either threshold being met triggers a scan update (default, safer).
@@ -97,8 +97,7 @@ slam_toolbox:
     scan_buffer_maximum_scan_distance: 10.0
 
     # Minimum match response value for fine scan matching.
-    # Tuning: Higher values (e.g. 0.2) force strict matches (less map distortion but may fail
-    # in featureless halls); lower values allow weaker matches (e.g. 0.05).
+    # Standard: 0.1. (0.2 causes links to be dropped in open areas, yanking robot backward).
     link_match_minimum_response_fine: 0.1
 
     # Maximum distance (meters) to search for scan matching links.
@@ -134,7 +133,7 @@ slam_toolbox:
 
     # Size of the search window (meters) for finding correlation matches.
     # Tuning: Larger values handle high linear speeds and poor odometry but increase CPU usage.
-    correlation_search_space_dimension: 0.8
+    correlation_search_space_dimension: 0.6
 
     # Resolution (meters per cell) of the search grid.
     # Tuning: Smaller values (e.g., 0.01) increase accuracy; larger values speed up matching.
@@ -147,7 +146,7 @@ slam_toolbox:
     # Size of the loop closure search window (meters).
     # Tuning: Larger values search a wider area when the robot returns to an old position,
     # helping recover from significant odometry drift, but increases CPU usage.
-    loop_search_space_dimension: 8.0
+    loop_search_space_dimension: 6.0
 
     # Resolution (meters per cell) of the loop closure search grid.
     loop_search_space_resolution: 0.05
@@ -160,18 +159,17 @@ slam_toolbox:
     # ==========================================================================
 
     # Penalty weight applied to translation updates that deviate from odometry.
-    # Tuning: Increase (e.g., 0.8) to trust your ESP32 odometry more; decrease to trust LiDAR matches more.
-    distance_variance_penalty: 0.3
+    distance_variance_penalty: 0.20
 
     # Penalty weight applied to rotation updates that deviate from odometry.
-    # Tuning: Increase if your robot rotates smoothly and you want to prevent LiDAR sliding on walls.
-    angle_variance_penalty: 0.3
+    # Higher penalty keeps IMU heading anchor so scan matching cannot jump to false local minima.
+    angle_variance_penalty: 1.0
 
     # Angular search range offset (radians) for fine matching.
     fine_search_angle_offset: 0.00349
 
-    # Angular search range offset (radians) for coarse matching.
-    coarse_search_angle_offset: 0.698
+    # Angular search range offset (radians) for coarse matching (~20 deg standard).
+    coarse_search_angle_offset: 0.349
 
     # Angular resolution (radians) for coarse matching grid.
     coarse_angle_resolution: 0.0349
@@ -180,7 +178,7 @@ slam_toolbox:
     minimum_angle_penalty: 0.9
 
     # Minimum score penalty for translation deviations.
-    minimum_distance_penalty: 0.5
+    minimum_distance_penalty: 0.20
 
     # Expand search windows if matching scores are low.
     use_response_expansion: true
@@ -215,8 +213,8 @@ slam_toolbox:
     # Note: slam_toolbox doesn't have a min_laser_range parameter. It reads range_min directly from the /scan topic header.
 
     # Maximum range (meters) of lidar points to use for drawing the map.
-    # Tuning: Reduce (e.g. 12.0) to ignore noisy long-range readings from the RPLidar.
-    max_laser_range: 12.0
+    # Tuned to 8.0m to match the exact maximum reliable range of HCLiDAR / Camsense X2M.
+    max_laser_range: 8.0
 
     # Minimum time (seconds) between processing successive scan updates.
     minimum_time_interval: 0.1
@@ -234,5 +232,7 @@ slam_toolbox:
     # Enables interactive mode in RViz, allowing users to move map nodes manually.
     enable_interactive_mode: true
 
-    # Minimum hit probability threshold to mark a cell as occupied.
+    # Minimum hit-to-pass ratio threshold to mark a cell as occupied.
+    # In SLAM Toolbox this is (hits / pass-throughs), NOT probability percentage.
+    # Standard: 0.1 (10%). Setting to 0.65 breaks map generation completely (0 black points).
     occupancy_threshold: 0.1

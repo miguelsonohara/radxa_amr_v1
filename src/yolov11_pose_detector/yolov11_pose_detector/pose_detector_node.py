@@ -9,9 +9,18 @@ Refactored for ROS 2 Jazzy:
 """
 
 import os
+
+# Prevent OpenMP/OpenBLAS/OpenCV thread contention on ARM SBC
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+
 import time
 from collections import deque
 import cv2
+cv2.setNumThreads(1)
 import numpy as np
 import rclpy
 from rclpy.node import Node
@@ -36,6 +45,13 @@ try:
 except ImportError:
     YOLO = None
     HAS_ULTRALYTICS = False
+
+try:
+    import ncnn
+    HAS_NCNN = True
+except ImportError:
+    ncnn = None
+    HAS_NCNN = False
 
 try:
     import onnxruntime as ort
@@ -80,14 +96,14 @@ class YoloV11PoseDetectorNode(Node):
         self.declare_parameter('nav_action_server', '/navigate_to_pose')
         self.declare_parameter('status_topic', '/general_status')
         
-        self.declare_parameter('workspace_dir', '/home/rctrobot/radxa_amr_v1')
+        self.declare_parameter('workspace_dir', os.path.expanduser('~/radxa_amr_v1'))
         self.declare_parameter('model_name', 'yolo11n-pose.onnx')
         self.declare_parameter('conf_threshold', 0.4)
         self.declare_parameter('nms_threshold', 0.45)
         self.declare_parameter('kp_conf_threshold', 0.4)
         self.declare_parameter('onnx_input_size', 320)
-        self.declare_parameter('onnx_threads', 2)
-        self.declare_parameter('target_fps', 3.0)
+        self.declare_parameter('onnx_threads', 4)
+        self.declare_parameter('target_fps', 5.0)
         
         self.declare_parameter('focal_length_x', 550.0)
         self.declare_parameter('focal_length_y', 550.0)
@@ -171,6 +187,8 @@ class YoloV11PoseDetectorNode(Node):
         # ----------------------------------------------------------------------
         # 3. Model Initialization
         # ----------------------------------------------------------------------
+        self.use_ncnn = False
+        self.ncnn_net = None
         self.use_onnx = False
         self.session = None
         self.model = None
@@ -180,8 +198,13 @@ class YoloV11PoseDetectorNode(Node):
         # 4. ROS Subscriptions, Publishers & Action Client
         # ----------------------------------------------------------------------
         self.bridge = CvBridge()
-        self.publisher = self.create_publisher(Image, output_topic, 10)
-        self.subscription = self.create_subscription(Image, input_topic, self.image_callback, qos_profile_sensor_data)
+        cam_qos = QoSProfile(
+            history=QoSHistoryPolicy.KEEP_LAST,
+            depth=1,
+            reliability=QoSReliabilityPolicy.BEST_EFFORT
+        )
+        self.publisher = self.create_publisher(Image, output_topic, cam_qos)
+        self.subscription = self.create_subscription(Image, input_topic, self.image_callback, cam_qos)
         
         status_qos = QoSProfile(
             history=QoSHistoryPolicy.KEEP_LAST,
@@ -193,7 +216,7 @@ class YoloV11PoseDetectorNode(Node):
         self.status_sub = self.create_subscription(String, status_topic, self.general_status_callback, status_qos)
         
         self.latest_scan = None
-        self.scan_subscription = self.create_subscription(LaserScan, scan_topic, self.scan_callback, 10)
+        self.scan_subscription = self.create_subscription(LaserScan, scan_topic, self.scan_callback, qos_profile_sensor_data)
         self.info_subscription = self.create_subscription(CameraInfo, camera_info_topic, self.camera_info_callback, qos_profile_sensor_data)
         
         self.tf_buffer = tf2_ros.Buffer()
@@ -229,11 +252,65 @@ class YoloV11PoseDetectorNode(Node):
         self.fused_distance = 0.0
         self.gesture_active = False
 
+        # Close-range (<50cm) Standing-in-front Trigger Parameters & State
+        self.declare_parameter('enable_standing_trigger', True)
+        self.declare_parameter('standing_duration_sec', 2.0)
+        self.declare_parameter('standing_front_fov_deg', 45.0)
+        self.declare_parameter('standing_max_lidar_dist_m', 0.55)
+        self.declare_parameter('standing_min_lidar_points', 4)
+        self.declare_parameter('standing_center_margin_px', 220.0)
+        self.declare_parameter('standing_grace_sec', 0.6)
+        self.declare_parameter('standing_cooldown_sec', 10.0)
+
+        self.enable_standing_trigger = bool(self.get_parameter('enable_standing_trigger').value)
+        self.standing_duration = float(self.get_parameter('standing_duration_sec').value)
+        self.standing_half_fov_rad = np.radians(float(self.get_parameter('standing_front_fov_deg').value) * 0.5)
+        self.standing_max_lidar_dist = float(self.get_parameter('standing_max_lidar_dist_m').value)
+        self.standing_min_lidar_points = int(self.get_parameter('standing_min_lidar_points').value)
+        self.standing_center_margin_px = float(self.get_parameter('standing_center_margin_px').value)
+        self.standing_grace_sec = float(self.get_parameter('standing_grace_sec').value)
+        self.standing_cooldown_sec = float(self.get_parameter('standing_cooldown_sec').value)
+
+        self.standing_start_time = None
+        self.standing_last_seen_time = 0.0
+        self.last_standing_trigger_time = 0.0
+        self.standing_elapsed = 0.0
+        self.front_lidar_dist = None
+
     # ==========================================================================
     # Initialization & Status Helpers
     # ==========================================================================
     def _init_yolo_model(self):
-        """Loads ONNX Runtime session or falls back to PyTorch YOLO."""
+        """Loads NCNN (fastest on ARM CPU), ONNX Runtime fallback, or PyTorch YOLO."""
+        base_stem = self.model_name.replace('.onnx', '').replace('.pt', '')
+        ncnn_candidates = [
+            (
+                os.path.join(self.workspace_dir, f"{base_stem}.ncnn.param"),
+                os.path.join(self.workspace_dir, f"{base_stem}.ncnn.bin"),
+            ),
+            (
+                os.path.join(self.workspace_dir, f"{base_stem.replace('-', '_')}.ncnn.param"),
+                os.path.join(self.workspace_dir, f"{base_stem.replace('-', '_')}.ncnn.bin"),
+            ),
+        ]
+
+        if HAS_NCNN:
+            for param_path, bin_path in ncnn_candidates:
+                if os.path.exists(param_path) and os.path.exists(bin_path):
+                    self.get_logger().info(f"Loading ARM-accelerated NCNN model: {param_path} ({self.onnx_threads} threads)")
+                    net = ncnn.Net()
+                    net.opt.use_vulkan_compute = False
+                    net.opt.num_threads = int(self.onnx_threads)
+                    net.opt.use_fp16_packed = True
+                    net.opt.use_fp16_storage = True
+                    net.opt.use_fp16_arithmetic = True
+                    if net.load_param(param_path) == 0 and net.load_model(bin_path) == 0:
+                        self.ncnn_net = net
+                        self.use_ncnn = True
+                        self.get_logger().info("NCNN session initialized successfully!")
+                        return
+                    self.get_logger().warn("Failed to load NCNN model files; falling back to ONNX Runtime.")
+
         onnx_model_name = self.model_name if self.model_name.endswith('.onnx') else self.model_name.replace('.pt', '.onnx')
         onnx_model_path = os.path.join(self.workspace_dir, onnx_model_name)
         
@@ -250,8 +327,8 @@ class YoloV11PoseDetectorNode(Node):
             if os.path.exists(onnx_model_path):
                 self.get_logger().info(f"Loading accelerated ONNX model: {onnx_model_path}")
                 opts = ort.SessionOptions()
-                opts.intra_op_num_threads = self.onnx_threads
-                opts.inter_op_num_threads = self.onnx_threads
+                opts.intra_op_num_threads = int(self.onnx_threads)
+                opts.inter_op_num_threads = 1
                 opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
                 opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
                 
@@ -273,10 +350,15 @@ class YoloV11PoseDetectorNode(Node):
 
     def _publish_general_status(self, status_str):
         """Updates internal status and publishes string to /general_status."""
+        prev_status = getattr(self, 'general_status', 'IDLE')
         self.general_status = status_str
         if status_str == "IDLE":
             self.navigation_status = "IDLE"
             self.target_type = "NONE"
+            self.standing_start_time = None
+            self.standing_elapsed = 0.0
+            if prev_status in ["SERVE", "RETURNING_HOME", "COMEBACK"]:
+                self.last_standing_trigger_time = time.time()
         msg = String()
         msg.data = status_str
         self.status_pub.publish(msg)
@@ -466,7 +548,7 @@ class YoloV11PoseDetectorNode(Node):
         start_time = cur_wall_time
         
         try:
-            if msg.encoding in ['mjpeg', '8UC1', 'jpeg', 'compressed'] or (len(msg.data) > 0 and msg.encoding not in ['bgr8', 'rgb8']):
+            if msg.encoding in ['mjpeg', '8UC1', 'jpeg', 'compressed']:
                 np_arr = np.frombuffer(msg.data, dtype=np.uint8)
                 cv_img = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
             else:
@@ -485,14 +567,17 @@ class YoloV11PoseDetectorNode(Node):
             self.get_logger().error(f"Image conversion failed: {e}")
             return
             
-        annotated_img = cv_img.copy()
+        has_debug_subs = self.publisher.get_subscription_count() > 0
+        annotated_img = cv_img.copy() if has_debug_subs else None
         orig_h, orig_w = cv_img.shape[:2]
         
         self.gesture_active = False
         target_goal_pose = None
 
-        # 1. Perform Inference
-        if self.use_onnx:
+        # 1. Perform Inference (NCNN -> ONNX -> PyTorch)
+        if self.use_ncnn:
+            detections = self._run_ncnn_inference(cv_img, orig_w, orig_h)
+        elif self.use_onnx:
             detections = self._run_onnx_inference(cv_img, orig_w, orig_h)
         else:
             detections = self._run_pytorch_inference(cv_img)
@@ -500,6 +585,7 @@ class YoloV11PoseDetectorNode(Node):
         num_persons = len(detections)
 
         # 2. Process Detections and Smart Multi-Person Selection
+        raw_waving = False
         if num_persons > 0:
             target_idx, target_det, raw_waving = self._select_target_person(detections)
 
@@ -511,13 +597,14 @@ class YoloV11PoseDetectorNode(Node):
             # Process tracking for the selected target person
             target_goal_pose = self._process_person_tracking(target_det['kpts'], target_det['kpts_conf'])
 
-            # Render Visualizations for all detected persons
-            for idx, det in enumerate(detections):
-                is_selected_waving = (idx == target_idx) and raw_waving
-                box_color = COLOR_EMERALD if is_selected_waving else COLOR_AMBER
-                label_prefix = "Target (Waving)" if is_selected_waving else "Person"
-                self._draw_detection_box(annotated_img, det['box'], det['score'], color=box_color, label_prefix=label_prefix)
-                self._draw_skeleton(annotated_img, det['kpts'], det['kpts_conf'])
+            # Render Visualizations only when debug_image has subscribers
+            if has_debug_subs:
+                for idx, det in enumerate(detections):
+                    is_selected_waving = (idx == target_idx) and raw_waving
+                    box_color = COLOR_EMERALD if is_selected_waving else COLOR_AMBER
+                    label_prefix = "Target (Waving)" if is_selected_waving else "Person"
+                    self._draw_detection_box(annotated_img, det['box'], det['score'], color=box_color, label_prefix=label_prefix)
+                    self._draw_skeleton(annotated_img, det['kpts'], det['kpts_conf'])
         else:
             self.gesture_buffer.append(False)
             self.gesture_active = False
@@ -532,8 +619,10 @@ class YoloV11PoseDetectorNode(Node):
         if self.navigation_status == "FAILED" and (cur_time - self.last_goal_failed_time) > 5.0:
             self.navigation_status = "IDLE"
 
-        # 4. Handle Navigation Action Triggering
+        # 4. Handle Navigation Action Triggering (Waving) & Close-Range Standing Trigger
         if self.gesture_active and target_goal_pose is not None:
+            self.standing_start_time = None
+            self.standing_elapsed = 0.0
             if self.general_status in ["IDLE", "SERVE"] and self.navigation_status in ["IDLE", "ARRIVED"]:
                 if (cur_time - self.last_goal_sent_time) > self.goal_cooldown_sec:
                     if target_goal_pose == "ALREADY_THERE":
@@ -552,23 +641,47 @@ class YoloV11PoseDetectorNode(Node):
                     self.get_logger().warn(
                         f"Hand-wave gesture detected, but ignored because robot is busy in state: general_status='{self.general_status}', nav_status='{self.navigation_status}'."
                     )
+        elif self._update_standing_trigger(detections, raw_waving, cur_time):
+            self.get_logger().info(
+                f"Person standing in front (lidar={self.front_lidar_dist:.2f}m <= {self.standing_max_lidar_dist:.2f}m) "
+                f"for {self.standing_duration:.1f}s! Triggering Web SERVE..."
+            )
+            self.navigation_status = "ARRIVED"
+            self.target_type = "NONE"
+            self._publish_general_status("SERVE")
 
-        # 4. Performance FPS & HUD Render
+        # 4. Performance FPS & HUD Render (skip HUD & publish if nobody subscribes)
         inf_time_ms = (time.time() - start_time) * 1000.0
         self._update_fps(start_time)
-        self._draw_hud(annotated_img, inf_time_ms, num_persons)
-
-        # 5. Publish Output Image
-        try:
-            pub_msg = self.bridge.cv2_to_imgmsg(annotated_img, encoding='bgr8')
-            pub_msg.header = msg.header
-            self.publisher.publish(pub_msg)
-        except Exception as e:
-            self.get_logger().error(f"Debug image publishing failed: {e}")
+        if has_debug_subs:
+            self._draw_hud(annotated_img, inf_time_ms, num_persons)
+            try:
+                pub_msg = self.bridge.cv2_to_imgmsg(annotated_img, encoding='bgr8')
+                pub_msg.header = msg.header
+                self.publisher.publish(pub_msg)
+            except Exception as e:
+                self.get_logger().error(f"Debug image publishing failed: {e}")
 
     # ==========================================================================
     # Inference Helpers
     # ==========================================================================
+    def _run_ncnn_inference(self, cv_img, orig_w, orig_h):
+        """Runs ARM NEON-accelerated NCNN model inference."""
+        mat_in = ncnn.Mat.from_pixels_resize(
+            cv_img,
+            ncnn.Mat.PixelType.PIXEL_BGR2RGB,
+            orig_w,
+            orig_h,
+            self.onnx_input_size,
+            self.onnx_input_size,
+        )
+        mat_in.substract_mean_normalize([], [1.0 / 255.0, 1.0 / 255.0, 1.0 / 255.0])
+        ex = self.ncnn_net.create_extractor()
+        ex.input('in0', mat_in)
+        _, mat_out = ex.extract('out0')
+        predictions = np.array(mat_out).T
+        return self._postprocess_yolo_pose(predictions, orig_w, orig_h)
+
     def _run_onnx_inference(self, cv_img, orig_w, orig_h):
         """Runs ONNX model inference and converts predictions to a list of detections."""
         img_resized = cv2.resize(cv_img, (self.onnx_input_size, self.onnx_input_size))
@@ -578,7 +691,10 @@ class YoloV11PoseDetectorNode(Node):
 
         outputs = self.session.run(None, {self.input_name: img_norm})
         predictions = outputs[0][0].T
+        return self._postprocess_yolo_pose(predictions, orig_w, orig_h)
 
+    def _postprocess_yolo_pose(self, predictions, orig_w, orig_h):
+        """Shared YOLO11-pose NMS and keypoint scaling for both NCNN and ONNX."""
         mask = predictions[:, 4] > self.conf_threshold
         predictions = predictions[mask]
 
@@ -834,6 +950,69 @@ class YoloV11PoseDetectorNode(Node):
         # Fallback to primary detection if no arm raised
         return 0, detections[0], False
 
+    def _check_front_lidar_presence(self):
+        """Checks 45-deg front cone on /scan for a person-sized cluster <= standing_max_lidar_dist_m."""
+        scan = self.latest_scan
+        if scan is None or len(scan.ranges) == 0:
+            return None
+
+        ranges = np.asarray(scan.ranges, dtype=np.float32)
+        angles = scan.angle_min + np.arange(len(ranges), dtype=np.float32) * scan.angle_increment
+        front_mask = np.abs(angles) <= self.standing_half_fov_rad
+        valid_mask = (
+            front_mask
+            & np.isfinite(ranges)
+            & (ranges >= max(0.05, float(scan.range_min)))
+            & (ranges <= self.standing_max_lidar_dist)
+        )
+        hits = ranges[valid_mask]
+        if len(hits) < self.standing_min_lidar_points:
+            return None
+        return float(np.median(hits))
+
+    def _update_standing_trigger(self, detections, raw_waving, cur_time):
+        """
+        Triggers SERVE directly to Web when a human stands within <50cm in front
+        (Camera confirms person + 45-deg front LiDAR confirms <=0.55m) for 2.0s.
+        """
+        if not self.enable_standing_trigger:
+            return False
+
+        if self.general_status != "IDLE" or self.navigation_status != "IDLE" or raw_waving:
+            self.standing_start_time = None
+            self.standing_elapsed = 0.0
+            self.front_lidar_dist = None
+            return False
+
+        if (cur_time - self.last_standing_trigger_time) < self.standing_cooldown_sec:
+            self.standing_start_time = None
+            self.standing_elapsed = 0.0
+            return False
+
+        has_center_person = any(
+            abs(((det['box'][0] + det['box'][2]) * 0.5) - self.c_x) <= self.standing_center_margin_px
+            for det in detections
+        )
+        front_dist = self._check_front_lidar_presence() if has_center_person else None
+        self.front_lidar_dist = front_dist
+
+        if has_center_person and front_dist is not None:
+            if self.standing_start_time is None:
+                self.standing_start_time = cur_time
+            self.standing_last_seen_time = cur_time
+            self.standing_elapsed = cur_time - self.standing_start_time
+            if self.standing_elapsed >= self.standing_duration:
+                self.standing_start_time = None
+                self.standing_elapsed = 0.0
+                self.last_standing_trigger_time = cur_time
+                return True
+        else:
+            if self.standing_start_time is not None and (cur_time - self.standing_last_seen_time) > self.standing_grace_sec:
+                self.standing_start_time = None
+                self.standing_elapsed = 0.0
+
+        return False
+
 
     def _process_person_tracking(self, kpts, kpts_conf):
         """Estimates distance, fuses LiDAR range data, and projects Nav2 target pose with moving average smoothing."""
@@ -1052,7 +1231,12 @@ class YoloV11PoseDetectorNode(Node):
         cv2.putText(img, "YOLOv11 SENSOR FUSION", (20, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.5, COLOR_EMERALD, 1, cv2.LINE_AA)
         cv2.line(img, (20, 38), (10 + hud_w - 10, 38), COLOR_EMERALD, 1)
 
-        backend_name = "ONNX Runtime (CPU-4T)" if self.use_onnx else "PyTorch (CPU)"
+        if self.use_ncnn:
+            backend_name = f"NCNN (FP16-{self.onnx_threads}T)"
+        elif self.use_onnx:
+            backend_name = f"ONNX (CPU-{self.onnx_threads}T)"
+        else:
+            backend_name = "PyTorch (CPU)"
         cv2.putText(img, f"Engine: {backend_name}", (20, 54), cv2.FONT_HERSHEY_SIMPLEX, 0.4, COLOR_WHITE, 1, cv2.LINE_AA)
         cv2.putText(img, f"FPS: {self.fps:.1f}", (20, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.4, COLOR_WHITE, 1, cv2.LINE_AA)
         cv2.putText(img, f"Latency: {inf_time_ms:.1f} ms", (20, 86), cv2.FONT_HERSHEY_SIMPLEX, 0.4, COLOR_WHITE, 1, cv2.LINE_AA)
@@ -1061,7 +1245,11 @@ class YoloV11PoseDetectorNode(Node):
         cv2.putText(img, dist_str, (20, 102), cv2.FONT_HERSHEY_SIMPLEX, 0.4, COLOR_WHITE, 1, cv2.LINE_AA)
 
         gest_color = COLOR_EMERALD if self.gesture_active else COLOR_WHITE
-        gest_str = "Gesture: TRIGGERED" if self.gesture_active else "Gesture: WAITING"
+        if self.standing_elapsed > 0.0 and self.front_lidar_dist is not None:
+            gest_str = f"Close: {self.front_lidar_dist:.2f}m ({self.standing_elapsed:.1f}/{self.standing_duration:.1f}s)"
+            gest_color = COLOR_AMBER
+        else:
+            gest_str = "Gesture: TRIGGERED" if self.gesture_active else "Gesture: WAITING"
         cv2.putText(img, gest_str, (20, 118), cv2.FONT_HERSHEY_SIMPLEX, 0.4, gest_color, 1, cv2.LINE_AA)
 
         status_color = COLOR_EMERALD if self.general_status in ["SERVE", "IDLE"] else COLOR_AMBER

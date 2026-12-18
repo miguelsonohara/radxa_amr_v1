@@ -10,6 +10,7 @@ Lifecycle:
 """
 
 import os
+import re
 import sys
 import time
 import json
@@ -23,18 +24,19 @@ from pathlib import Path
 from typing import Dict, Any, Optional, Tuple, List
 
 # Core Directory Layout
-OTA_BASE_DIR = Path("/home/rctrobot/ota")
+HOME_DIR = Path.home()
+OTA_BASE_DIR = HOME_DIR / "ota"
 RELEASES_DIR = OTA_BASE_DIR / "releases"
 STAGING_DIR = OTA_BASE_DIR / "staging"
 STATE_FILE = OTA_BASE_DIR / "ota_state.json"
 
-ROBOT_DATA_DIR = Path("/home/rctrobot/robot_data")
+ROBOT_DATA_DIR = HOME_DIR / "robot_data"
 MAPS_DIR = ROBOT_DATA_DIR / "maps"
 CONFIG_DIR = ROBOT_DATA_DIR / "config"
 
-AMR_LINK = Path("/home/rctrobot/radxa_amr_v1")
-AMR_NEXT_LINK = Path("/home/rctrobot/radxa_amr_next")
-AMR_CURRENT_TARGET = Path("/home/rctrobot/radxa_amr_current")
+AMR_LINK = HOME_DIR / "radxa_amr_v1"
+AMR_NEXT_LINK = HOME_DIR / "radxa_amr_next"
+AMR_CURRENT_TARGET = HOME_DIR / "radxa_amr_current"
 
 SERVICE_NAME = "robot_bringup.service"
 GITHUB_REPO = "miguelsonohara/radxa_amr_v1"
@@ -42,9 +44,9 @@ HEALTHCHECK_TIMEOUT_SEC = 45
 
 
 def get_free_disk_mb() -> int:
-    """Returns available disk space in MB for /home/rctrobot."""
+    """Returns available disk space in MB for user home."""
     try:
-        stat = os.statvfs("/home/rctrobot")
+        stat = os.statvfs(str(HOME_DIR))
         return int((stat.f_bavail * stat.f_frsize) / (1024 * 1024))
     except Exception:
         return 0
@@ -131,7 +133,9 @@ class OTAEngine:
         self._update_state("CHECKING_SAFETY", 5, "Kiểm tra an toàn robot...")
         try:
             # Query the latest message on /cmd_vel using ros2 topic echo
-            cmd = "source /opt/ros/jazzy/setup.bash && ros2 topic echo /cmd_vel --once --timeout 1.5"
+            ws_setup = AMR_LINK / "install" / "setup.bash"
+            ws_source = f" && source '{ws_setup}'" if ws_setup.exists() else ""
+            cmd = f"source /opt/ros/jazzy/setup.bash{ws_source} && ros2 topic echo /cmd_vel --once --timeout 1.5"
             res = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=3)
             if res.returncode == 0 and res.stdout:
                 # Parse linear x and angular z
@@ -182,7 +186,7 @@ class OTAEngine:
             if sha256_url:
                 try:
                     s_req = urllib.request.Request(sha256_url, headers={"User-Agent": "ReceptionistRobot-OTA/1.0"})
-                    with urllib.request.urlopen(s_req, timeout=5) as s_resp:
+                    with urllib.request.urlopen(s_req, timeout=15) as s_resp:
                         sha_content = s_resp.read().decode("utf-8").strip()
                         # Extract 64-char hex string
                         hex_matches = re.findall(r"[a-fA-F0-9]{64}", sha_content)
@@ -276,15 +280,15 @@ class OTAEngine:
             new_map_dir.symlink_to(MAPS_DIR)
 
         self._update_state("SWITCHING_LINK", 85, "Hoán đổi Atomic Symlink phiên bản...")
-        # Step A: Atomically link /home/rctrobot/radxa_amr_next to new release
+        # Step A: Atomically link radxa_amr_next to new release
         subprocess.run(["ln", "-sfn", str(dest_dir), str(AMR_NEXT_LINK)], check=True)
-        # Step B: Atomic rename /home/rctrobot/radxa_amr_next -> /home/rctrobot/radxa_amr_current
+        # Step B: Atomic rename radxa_amr_next -> radxa_amr_current
         subprocess.run(["mv", "-Tf", str(AMR_NEXT_LINK), str(AMR_CURRENT_TARGET)], check=True)
-        # Step C: Ensure /home/rctrobot/radxa_amr_v1 points to current target or dest_dir
+        # Step C: Ensure radxa_amr_v1 points to current target or dest_dir
         if AMR_LINK.is_symlink() or not AMR_LINK.exists():
             subprocess.run(["ln", "-sfn", str(dest_dir), str(AMR_LINK)], check=True)
         elif AMR_LINK.is_dir():
-            # If it's a real directory (original clone), we point /home/rctrobot/radxa_amr_current to dest_dir
+            # If it's a real directory (original clone), radxa_amr_current points to dest_dir
             pass
 
         return dest_dir
@@ -306,7 +310,9 @@ class OTAEngine:
             chk = subprocess.run(["systemctl", "is-active", SERVICE_NAME], capture_output=True, text=True)
             if chk.stdout.strip() == "active":
                 # 2. Check if /odom topic receives message
-                cmd = "source /opt/ros/jazzy/setup.bash && ros2 topic echo /odom --once --timeout 2"
+                ws_setup = AMR_LINK / "install" / "setup.bash"
+                ws_source = f" && source '{ws_setup}'" if ws_setup.exists() else ""
+                cmd = f"source /opt/ros/jazzy/setup.bash{ws_source} && ros2 topic echo /odom --once --timeout 2"
                 echo_res = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=5)
                 if echo_res.returncode == 0 and "pose" in echo_res.stdout:
                     return True
