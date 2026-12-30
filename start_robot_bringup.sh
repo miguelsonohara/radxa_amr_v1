@@ -243,28 +243,34 @@ ros2 launch receptionist_robot_bringup bringup.launch.py \
 LAUNCH_PID=$!
 
 echo "[bringup] waiting for ESP32 /odom before confirming Nav2..."
+GOT_ODOM=0
 elapsed=0
 while [ "$elapsed" -lt 120 ]; do
     if timeout 2 ros2 topic echo /odom --once >/dev/null 2>&1; then
         echo "[bringup] /odom is publishing"
+        GOT_ODOM=1
         break
     fi
     sleep 1
     elapsed=$((elapsed + 1))
 done
 
-echo "[bringup] ensuring Nav2 lifecycle is active"
-elapsed=0
-while [ "$elapsed" -lt 90 ]; do
-    if timeout 8 ros2 service call /lifecycle_manager_navigation/is_active std_srvs/srv/Trigger 2>/dev/null | grep -q 'success=True'; then
-        echo "[bringup] Nav2 is active"
-        break
-    fi
-    echo "[bringup] Nav2 not active yet — retry STARTUP"
-    timeout 25 ros2 service call /lifecycle_manager_navigation/manage_nodes \
-        nav2_msgs/srv/ManageLifecycleNodes '{command: 0}' >/dev/null 2>&1 || true
-    sleep 3
-    elapsed=$((elapsed + 3))
-done
+if [ "$GOT_ODOM" -eq 1 ]; then
+    echo "[bringup] ensuring Nav2 lifecycle is active"
+    elapsed=0
+    while [ "$elapsed" -lt 90 ]; do
+        if timeout 8 ros2 service call /lifecycle_manager_navigation/is_active std_srvs/srv/Trigger 2>/dev/null | grep -q 'success=True'; then
+            echo "[bringup] Nav2 is active"
+            break
+        fi
+        echo "[bringup] Nav2 not active yet — retry STARTUP"
+        timeout 25 ros2 service call /lifecycle_manager_navigation/manage_nodes \
+            nav2_msgs/srv/ManageLifecycleNodes '{command: 0}' >/dev/null 2>&1 || true
+        sleep 5
+        elapsed=$((elapsed + 5))
+    done
+else
+    echo "[bringup] WARNING: /odom not detected after 120s (ESP32 disconnected?) — skipping Nav2 STARTUP retry loop to save CPU"
+fi
 
 wait "$LAUNCH_PID"

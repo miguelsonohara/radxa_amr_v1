@@ -53,13 +53,11 @@ from yolov11_pose_detector.yolox_wave_engine import (
     resolve_model_file,
 )
 
-# Disabled top-level imports so NCNN/YOLOX+1DCNN never loads torch/ultralytics/onnxruntime into RAM.
-# try:
-#     from ultralytics import YOLO
-#     HAS_ULTRALYTICS = True
-# except ImportError:
+# Optional legacy backends stay lazy/disabled at module import to avoid loading unused runtimes into RAM.
 YOLO = None
 HAS_ULTRALYTICS = False
+ort = None
+HAS_ONNXRUNTIME = False
 
 try:
     import ncnn
@@ -67,13 +65,6 @@ try:
 except ImportError:
     ncnn = None
     HAS_NCNN = False
-
-# try:
-#     import onnxruntime as ort
-#     HAS_ONNXRUNTIME = True
-# except ImportError:
-ort = None
-HAS_ONNXRUNTIME = False
 
 
 # ==============================================================================
@@ -145,7 +136,10 @@ class YoloV11PoseDetectorNode(Node):
         self.declare_parameter('status_topic', '/general_status')
 
         self.declare_parameter('workspace_dir', '/home/rctrobot/radxa_amr_v1')
-        self.declare_parameter('detector_backend', 'yolox_cnn')
+        self.declare_parameter('detector_backend', 'wavenet')
+        self.declare_parameter('wavenet_model_path', '')
+        self.declare_parameter('wavenet_input_size', 160)
+        self.declare_parameter('wavenet_threads', 2)
         self.declare_parameter('yolox_param_path', '')
         self.declare_parameter('yolox_bin_path', '')
         self.declare_parameter('wave_npz_path', '')
@@ -166,9 +160,9 @@ class YoloV11PoseDetectorNode(Node):
         self.declare_parameter('kp_conf_threshold', 0.4)
         self.declare_parameter('onnx_input_size', 320)
         self.declare_parameter('onnx_threads', 2)
-        self.declare_parameter('target_fps', 10.0)
+        self.declare_parameter('target_fps', 12.0)
         self.declare_parameter('pin_ai_to_big_cores', True)
-        self.declare_parameter('target_ui_fps', 30.0)
+        self.declare_parameter('target_ui_fps', 12.0)
 
         self.declare_parameter('focal_length_x', 550.0)
         self.declare_parameter('focal_length_y', 550.0)
@@ -224,6 +218,9 @@ class YoloV11PoseDetectorNode(Node):
 
         self.workspace_dir = self.get_parameter('workspace_dir').value
         self.detector_backend = str(self.get_parameter('detector_backend').value).strip().lower()
+        self.wavenet_model_path = str(self.get_parameter('wavenet_model_path').value)
+        self.wavenet_input_size = int(self.get_parameter('wavenet_input_size').value)
+        self.wavenet_threads = int(self.get_parameter('wavenet_threads').value)
         self.yolox_param_path = str(self.get_parameter('yolox_param_path').value)
         self.yolox_bin_path = str(self.get_parameter('yolox_bin_path').value)
         self.wave_npz_path = str(self.get_parameter('wave_npz_path').value)
@@ -322,6 +319,7 @@ class YoloV11PoseDetectorNode(Node):
             'target_idx': -1,
             'raw_waving': False,
             'gesture_active': False,
+            'frame_corrupted': False,
             'inf_time_ms': 0.0,
             'ai_fps': 0.0,
             'fused_distance': 0.0,
@@ -334,6 +332,10 @@ class YoloV11PoseDetectorNode(Node):
 
         self._big_cpu_cores = _detect_big_cpu_cores() if self.pin_ai_to_big_cores else set()
 
+        self.use_wavenet = False
+        self.wavenet_engine = None
+        self.wavenet_runtime = "LiteRT"
+        self._flat_frame_streak = 0
         self.use_yolox_cnn = False
         self.yolox_detector = None
         self.wave_tracker = None
@@ -431,7 +433,39 @@ class YoloV11PoseDetectorNode(Node):
                     pass
 
     def _init_yolo_model(self):
-        """Loads YOLOX-Nano NCNN + Wave1DCNN (default) or legacy YOLO11-Pose backends."""
+        """Loads WaveNet LiteRT/ONNX (default), YOLOX-Nano NCNN + Wave1DCNN, or legacy YOLO11-Pose backends."""
+        if self.detector_backend == 'wavenet':
+            from yolov11_pose_detector.wavenet_engine import WaveNetWaveEngine
+
+            if self.wavenet_model_path:
+                model_path = resolve_model_file(
+                    os.path.basename(self.wavenet_model_path),
+                    self.workspace_dir,
+                    self.wavenet_model_path,
+                )
+            else:
+                model_path = resolve_model_file('movenet.tflite', self.workspace_dir, '')
+
+            if not model_path:
+                expected_name = self.wavenet_model_path or 'movenet.tflite'
+                raise RuntimeError(
+                    f"WaveNet model '{expected_name}' not found (wavenet_model_path='{self.wavenet_model_path}', "
+                    f"workspace_dir='{self.workspace_dir}')."
+                )
+            expected_runtime = 'LiteRT' if str(model_path).lower().endswith('.tflite') else 'ONNX'
+            self.get_logger().info(
+                f"Loading WaveNet {expected_runtime} backend ({self.wavenet_input_size}px, {self.wavenet_threads} threads): {model_path}"
+            )
+            self.wavenet_engine = WaveNetWaveEngine(
+                model_path=model_path,
+                input_size=self.wavenet_input_size,
+                threads=self.wavenet_threads,
+            )
+            self.wavenet_runtime = getattr(self.wavenet_engine.detector, 'runtime_name', 'LiteRT')
+            self.use_wavenet = True
+            self.get_logger().info(f"WaveNet {self.wavenet_runtime} backend initialized successfully!")
+            return
+
         if self.detector_backend == 'yolox_cnn' and HAS_NCNN:
             param_path = resolve_model_file('model.ncnn.param', self.workspace_dir, self.yolox_param_path)
             bin_path = resolve_model_file('model.ncnn.bin', self.workspace_dir, self.yolox_bin_path)
@@ -761,17 +795,20 @@ class YoloV11PoseDetectorNode(Node):
     # Frame Decode & Worker Threads (AI Inference + Gated 30 FPS Render/Stream)
     # ==========================================================================
     def _decode_image_msg(self, msg):
-        """Decodes a ROS Image message (including raw MJPEG) and applies cached undistortion."""
+        """Decodes a ROS Image message (raw BGR/RGB or raw MJPEG) without extra full-frame copies."""
         try:
-            raw_bytes = bytes(msg.data)
-            is_jpeg = (
-                msg.encoding in ['mjpeg', '8UC1', 'jpeg', 'compressed']
-                or (len(raw_bytes) >= 2 and raw_bytes[0] == 0xFF and raw_bytes[1] == 0xD8)
-            )
-            if is_jpeg:
-                np_arr = np.frombuffer(raw_bytes, dtype=np.uint8)
-                cv_img = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
-                if cv_img is None and msg.encoding == '8UC1':
+            encoding = msg.encoding
+            buf = np.frombuffer(msg.data, dtype=np.uint8)
+            if encoding == 'bgr8' and msg.height > 0 and msg.width > 0:
+                cv_img = buf.reshape(msg.height, msg.width, 3)
+            elif encoding == 'rgb8' and msg.height > 0 and msg.width > 0:
+                cv_img = cv2.cvtColor(buf.reshape(msg.height, msg.width, 3), cv2.COLOR_RGB2BGR)
+            elif (
+                encoding in ('mjpeg', '8UC1', 'jpeg', 'compressed')
+                or (len(buf) >= 2 and buf[0] == 0xFF and buf[1] == 0xD8)
+            ):
+                cv_img = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+                if cv_img is None and encoding == '8UC1':
                     cv_img = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
             else:
                 cv_img = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
@@ -789,11 +826,12 @@ class YoloV11PoseDetectorNode(Node):
             self.get_logger().error(f"Image conversion failed: {exc}", throttle_duration_sec=5.0)
             return None
 
-    def _get_decoded_frame(self, msg_seq, msg):
-        """Returns a BGR copy for `msg_seq`, caching decode across AI and Render workers."""
+    def _get_decoded_frame(self, msg_seq, msg, copy=True):
+        """Returns a decoded BGR frame for `msg_seq`, caching decode across AI and Render workers."""
         with self._state_lock:
             if self._decoded_cache_seq == msg_seq and self._decoded_cache_img is not None:
-                return self._decoded_cache_img.copy(), self._decoded_cache_header
+                cached = self._decoded_cache_img.copy() if copy else self._decoded_cache_img
+                return cached, self._decoded_cache_header
 
         cv_img = self._decode_image_msg(msg)
         if cv_img is None:
@@ -803,7 +841,19 @@ class YoloV11PoseDetectorNode(Node):
             self._decoded_cache_seq = msg_seq
             self._decoded_cache_img = cv_img
             self._decoded_cache_header = msg.header
-        return cv_img.copy(), msg.header
+        return (cv_img.copy() if copy else cv_img), msg.header
+
+    @staticmethod
+    def _extract_frame_timestamp(header):
+        """Extracts ROS header timestamp in seconds, falling back to monotonic clock."""
+        if header is not None:
+            stamp = getattr(header, 'stamp', None)
+            if stamp is not None:
+                sec = getattr(stamp, 'sec', 0)
+                nanosec = getattr(stamp, 'nanosec', 0)
+                if sec != 0 or nanosec != 0:
+                    return float(sec) + float(nanosec) * 1e-9
+        return time.monotonic()
 
     def _ai_inference_worker(self):
         """Dedicated worker thread running YOLO pose inference, LiDAR fusion, and gesture triggers."""
@@ -846,16 +896,34 @@ class YoloV11PoseDetectorNode(Node):
                 t0 = time.perf_counter()
                 self.last_inference_time = t0
 
-                cv_img, _ = self._get_decoded_frame(msg_seq, msg)
+                cv_img, header = self._get_decoded_frame(msg_seq, msg, copy=False)
                 if cv_img is None:
                     continue
 
+                sample = cv_img[::16, ::16]
+                frame_std = float(sample.std(axis=(0, 1)).max()) if sample.ndim == 3 else float(sample.std())
+                frame_corrupted = frame_std < 1.0
+                if frame_corrupted:
+                    self._flat_frame_streak += 1
+                    if self._flat_frame_streak >= 5:
+                        self.get_logger().error(
+                            f"Camera feed appears corrupted/flat (std={frame_std:.2f}, "
+                            f"mean_bgr={sample.mean(axis=(0, 1)).round(1).tolist()}, "
+                            f"streak={self._flat_frame_streak}).",
+                            throttle_duration_sec=5.0,
+                        )
+                else:
+                    self._flat_frame_streak = 0
+
                 orig_h, orig_w = cv_img.shape[:2]
 
-                # 1. Perform Inference (YOLOX+1DCNN -> NCNN -> ONNX -> PyTorch)
+                # 1. Perform Inference (WaveNet -> YOLOX+1DCNN -> NCNN -> ONNX -> PyTorch)
                 valid_hands_px = []
                 rejected_hands_px = []
-                if self.use_yolox_cnn:
+                if self.use_wavenet:
+                    frame_ts = self._extract_frame_timestamp(header)
+                    detections = self.wavenet_engine.process_frame(cv_img, frame_ts)
+                elif self.use_yolox_cnn:
                     persons, hands = self.yolox_detector.predict(
                         cv_img,
                         person_conf=self.person_conf,
@@ -897,14 +965,16 @@ class YoloV11PoseDetectorNode(Node):
 
                 if len(detections) > 0:
                     target_idx, target_det, raw_waving = self._select_target_person(detections)
-                    if self.use_yolox_cnn:
-                        # CrowdPersonWaveTracker already maintains 12-frame CNN + hysteresis confirmation
+                    if self.use_wavenet or self.use_yolox_cnn:
+                        # Stateful backends already maintain temporal confirmation & hold logic
                         self.gesture_active = raw_waving
                     else:
                         self.gesture_buffer.append(raw_waving)
                         self.gesture_active = sum(self.gesture_buffer) >= self.gesture_trigger_thresh
                     if target_det.get('kpts') is not None:
                         target_goal_pose = self._process_person_tracking(target_det['kpts'], target_det['kpts_conf'])
+                        if target_goal_pose is None and self.use_wavenet:
+                            target_goal_pose = self._process_person_tracking_from_box(target_det['box'])
                     else:
                         target_goal_pose = self._process_person_tracking_from_box(target_det['box'])
                 else:
@@ -963,6 +1033,7 @@ class YoloV11PoseDetectorNode(Node):
                         'target_idx': target_idx,
                         'raw_waving': raw_waving,
                         'gesture_active': self.gesture_active,
+                        'frame_corrupted': frame_corrupted,
                         'inf_time_ms': inf_time_ms,
                         'ai_fps': ema_ai_fps,
                         'fused_distance': self.fused_distance,
@@ -1030,16 +1101,18 @@ class YoloV11PoseDetectorNode(Node):
                     is_det_waving = bool(det.get('waving', is_selected_waving))
                     box_color = COLOR_EMERALD if (is_selected_waving or is_det_waving) else COLOR_AMBER
                     if 'tid' in det:
-                        label_prefix = (
-                            f"ID {det['tid']} WAVE[S{det.get('stage', 1)}]"
-                            if is_det_waving
-                            else f"ID {det['tid']}"
-                        )
+                        if is_det_waving and det.get('gesture'):
+                            label_prefix = f"ID {det['tid']} {det['gesture']}"
+                        elif is_det_waving:
+                            label_prefix = f"ID {det['tid']} WAVE[S{det.get('stage', 1)}]"
+                        else:
+                            label_prefix = f"ID {det['tid']}"
                     else:
                         label_prefix = "Target (Waving)" if is_selected_waving else "Person"
                     self._draw_detection_box(raw_frame, det['box'], det['score'], color=box_color, label_prefix=label_prefix)
                     if det.get('kpts') is not None and det.get('kpts_conf') is not None:
-                        self._draw_skeleton(raw_frame, det['kpts'], det['kpts_conf'])
+                        skel_conf = 0.2 if self.use_wavenet else self.kp_conf_threshold
+                        self._draw_skeleton(raw_frame, det['kpts'], det['kpts_conf'], conf_threshold=skel_conf)
 
                 self.ui_fps = ema_ui_fps
                 self._draw_hud(
@@ -1234,17 +1307,18 @@ class YoloV11PoseDetectorNode(Node):
         cv2.rectangle(img, (x1, tag_y1), (tag_x2, tag_y1 + lh + 8), color, -1)
         cv2.putText(img, label, (x1 + 6, tag_y1 + lh + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.5, COLOR_WHITE, 1, cv2.LINE_AA)
 
-    def _draw_skeleton(self, img, kpts, kpts_conf):
+    def _draw_skeleton(self, img, kpts, kpts_conf, conf_threshold=None):
         """Draws body joints and skeleton connections."""
+        thr = self.kp_conf_threshold if conf_threshold is None else conf_threshold
         for pt1_idx, pt2_idx in SKELETON_CONNECTIONS:
             if pt1_idx < len(kpts) and pt2_idx < len(kpts):
-                if kpts_conf[pt1_idx] > self.kp_conf_threshold and kpts_conf[pt2_idx] > self.kp_conf_threshold:
+                if kpts_conf[pt1_idx] > thr and kpts_conf[pt2_idx] > thr:
                     x1_k, y1_k = kpts[pt1_idx].astype(int)
                     x2_k, y2_k = kpts[pt2_idx].astype(int)
                     cv2.line(img, (x1_k, y1_k), (x2_k, y2_k), COLOR_NEON_BLUE, 2, cv2.LINE_AA)
 
         for pt_idx in range(len(kpts)):
-            if kpts_conf[pt_idx] > self.kp_conf_threshold:
+            if kpts_conf[pt_idx] > thr:
                 xk, yk = kpts[pt_idx].astype(int)
                 cv2.circle(img, (xk, yk), 4, COLOR_NEON_PINK, -1, cv2.LINE_AA)
                 cv2.circle(img, (xk, yk), 6, COLOR_WHITE, 1, cv2.LINE_AA)
@@ -1671,11 +1745,19 @@ class YoloV11PoseDetectorNode(Node):
         cv2.addWeighted(bg, 0.65, roi, 0.35, 0, roi)
 
         cv2.rectangle(img, (hud_x, hud_y), (hud_x + hud_w, hud_y + hud_h), COLOR_EMERALD, 1, cv2.LINE_AA)
-        hud_title = "YOLOX+CNN SENSOR FUSION" if self.use_yolox_cnn else "YOLOv11 SENSOR FUSION"
+        if self.use_wavenet:
+            hud_title = "WAVENET SENSOR FUSION"
+        elif self.use_yolox_cnn:
+            hud_title = "YOLOX+CNN SENSOR FUSION"
+        else:
+            hud_title = "YOLOv11 SENSOR FUSION"
         cv2.putText(img, hud_title, (20, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.5, COLOR_EMERALD, 1, cv2.LINE_AA)
         cv2.line(img, (20, 38), (hud_x + hud_w - 10, 38), COLOR_EMERALD, 1)
 
-        if self.use_yolox_cnn:
+        if self.use_wavenet:
+            runtime_tag = getattr(self, 'wavenet_runtime', 'LiteRT')
+            backend_name = f"WaveNet {runtime_tag} ({self.wavenet_input_size}px-{self.wavenet_threads}T)"
+        elif self.use_yolox_cnn:
             backend_name = f"YOLOX+1DCNN NCNN ({self.onnx_threads}T)"
         elif self.use_ncnn:
             backend_name = f"NCNN (FP16-{self.onnx_threads}T)"
@@ -1702,7 +1784,10 @@ class YoloV11PoseDetectorNode(Node):
         cv2.putText(img, dist_str, (20, 102), cv2.FONT_HERSHEY_SIMPLEX, 0.4, COLOR_WHITE, 1, cv2.LINE_AA)
 
         gest_color = COLOR_EMERALD if gesture_active else COLOR_WHITE
-        if standing_elapsed > 0.0 and front_lidar_dist is not None:
+        if ai_state and ai_state.get('frame_corrupted'):
+            gest_str = "CAM ERROR: FLAT/GREEN FEED"
+            gest_color = COLOR_CRIMSON
+        elif standing_elapsed > 0.0 and front_lidar_dist is not None:
             gest_str = f"Close: {front_lidar_dist:.2f}m ({standing_elapsed:.1f}/{self.standing_duration:.1f}s)"
             gest_color = COLOR_AMBER
         else:

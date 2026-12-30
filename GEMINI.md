@@ -105,8 +105,8 @@ LiDAR sensor drivers configured to publish on `/scan` relative to the `laser` co
 * **RPLidar C1 / A1 / A2 (`sllidar_ros2`):** Supported as an alternative via USB serial (`/dev/ttyUSB0` or `/dev/robot_lidar`).
 
 ### 📂 `yolov11_pose_detector` & `usb_cam`
-* **`usb_cam`:** V4L2 video capture node publishing to `/image_raw`.
-* **`yolov11_pose_detector`:** Deep learning person & pose detection utilizing ONNX Runtime (`yolo11n-pose.onnx`). Throttled to ~3 FPS with 2 ONNX threads on CPU to conserve CPU cores for Nav2 and Web Kiosk.
+* **`usb_cam`:** V4L2 video capture node publishing `rgb8` to `/image_raw` (`mjpeg2rgb` @ 15 FPS, avoiding `raw_mjpeg` YUV422 mislabeling and solid-green frames).
+* **`yolov11_pose_detector`:** Deep learning person & wave detection (`wavenet` backend running FP16 MultiPose Lightning `models/movenet.tflite` via LiteRT XNNPACK at `160px`, `2` Cortex-A73 big-core threads, `12.0` target FPS). Explicit `.onnx` overrides (`wavenet.onnx`), `yolox_cnn`, and legacy backends remain selectable.
 
 ### 📂 `scripts/` (Daemons, Utilities & Relocalization)
 * **`scripts/robot_agent.py`:** Lightweight HTTP daemon listening on `127.0.0.1:5001`:

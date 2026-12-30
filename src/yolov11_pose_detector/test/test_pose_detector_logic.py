@@ -273,4 +273,54 @@ def test_wave_1dcnn_and_crowd_tracker():
     assert triggered is True
 
 
+def test_opencv_cam_resolve_device_skips_non_usb_video0(monkeypatch):
+    """Verifies resolve_camera_device skips non-USB /dev/video0 (meson-vdec) and preserves valid USB by-id paths."""
+    import yolov11_pose_detector.opencv_cam_node as cam_mod
+
+    valid_devices = {'/dev/video1', '/dev/v4l/by-id/my-cam-index0'}
+    existing_paths = {'/dev/video0', '/dev/video1', '/dev/v4l/by-id/my-cam-index0'}
+
+    def fake_is_usb(path):
+        return path in valid_devices
+
+    def fake_exists(path):
+        return path in existing_paths
+
+    def fake_realpath(path):
+        if path == '/dev/v4l/by-id/my-cam-index0':
+            return '/dev/video1'
+        return path
+
+    def fake_glob(pattern):
+        if 'video' in pattern:
+            return ['/dev/video0', '/dev/video1']
+        return []
+
+    monkeypatch.setattr(cam_mod, '_is_usb_capture_cam', fake_is_usb)
+    monkeypatch.setattr(cam_mod.os.path, 'exists', fake_exists)
+    monkeypatch.setattr(cam_mod.os.path, 'realpath', fake_realpath)
+    monkeypatch.setattr(cam_mod.glob, 'glob', fake_glob)
+
+    assert cam_mod.resolve_camera_device('/dev/video0') == '/dev/video1'
+    assert cam_mod.resolve_camera_device('/dev/v4l/by-id/my-cam-index0') == '/dev/v4l/by-id/my-cam-index0'
+
+
+def test_opencv_cam_is_flat_frame_detects_solid_green():
+    """Verifies is_flat_frame flags solid green YUV-corrupted frames and accepts textured frames."""
+    from yolov11_pose_detector.opencv_cam_node import is_flat_frame
+
+    solid_green = np.empty((480, 640, 3), dtype=np.uint8)
+    solid_green[:, :] = [0, 135, 0]
+    flat_green, std_green = is_flat_frame(solid_green)
+    assert flat_green is True
+    assert std_green < 1.0
+
+    rng = np.random.default_rng(42)
+    textured = rng.integers(0, 256, size=(480, 640, 3), dtype=np.uint8)
+    flat_tex, std_tex = is_flat_frame(textured)
+    assert flat_tex is False
+    assert std_tex > 10.0
+
+
+
 

@@ -65,8 +65,13 @@ def find_camera_device():
 
 
 def select_camera_pixel_format(dev, found):
-    """Selects a valid ROS rgb8-emitting usb_cam pixel_format ('mjpeg2rgb' or 'yuyv2rgb').
-    Avoids 'raw_mjpeg' because ros-jazzy usb_cam mislabels raw MJPEG buffers as 'yuv422'.
+    """Selects 'mjpeg2rgb' when MJPG is supported, else 'yuyv2rgb'.
+
+    Root cause: ros-jazzy-usb-cam's RAW_MJPEG sets requires_conversion=false and
+    labels AV_PIX_FMT_YUV422P as 'yuv422', causing zeroed/unconverted YUV422
+    buffers (BGR=[0,135,0] solid green canvas). 'mjpeg2rgb' keeps compressed
+    MJPG over USB 2.0 (~30 KB/frame) while publishing valid rgb8 over local
+    ROS 2 Shared Memory.
     """
     if not found or not os.path.exists(dev):
         return 'mjpeg2rgb'
@@ -186,7 +191,7 @@ def generate_launch_description():
     declare_camera_pixel_format = DeclareLaunchArgument(
         'camera_pixel_format',
         default_value=default_cam_pixel_format,
-        description='usb_cam pixel format (mjpeg2rgb or yuyv2rgb)'
+        description='usb_cam pixel format (mjpeg2rgb for USB MJPG + valid rgb8 SHM output, or yuyv2rgb)'
     )
 
     declare_enable_camera = DeclareLaunchArgument(
@@ -269,7 +274,7 @@ def generate_launch_description():
             'video_device': LaunchConfiguration('camera_device'),
             'image_width': 640,
             'image_height': 480,
-            'framerate': 10.0,
+            'framerate': 15.0,
             'pixel_format': LaunchConfiguration('camera_pixel_format'),
             'io_method': 'mmap'
         }],

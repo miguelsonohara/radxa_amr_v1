@@ -27,6 +27,11 @@ This skill documents actionable operational procedures for developing, building,
 >    - Sau đó chỉ gọi `run_command` chạy file runner đó **đúng 1 lần duy nhất** (ví dụ: `bash /home/rctrobot/radxa_amr_v1/scripts/runner.sh`).
 > 3. **Lợi ích:** Người dùng chỉ cần xem qua diff của file runner quen thuộc và bấm **Accept 1 lần** là toàn bộ chuỗi tác vụ / kiểm thử được thực thi xong, tránh làm rác thư mục dự án và tiết kiệm tối đa thời gian.
 
+## 📚 QUY TẮC ĐỒNG BỘ TÀI LIỆU (DOCUMENTATION RULE)
+
+> [!IMPORTANT]
+> Every new feature or fix MUST add or update the related documentation (`AGENTS.md`, `docs/ARCHITECTURE.md`, `docs/CODE_MAP.md`, `docs/ADD_BACKEND.md`, etc.) in the **same task**. A task is NOT considered done until the documentation matches the code.
+
 ---
 
 ## 1. Build and Environment Setup
