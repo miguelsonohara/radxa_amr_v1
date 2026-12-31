@@ -49,13 +49,13 @@ def _is_usb_capture_cam(dev):
 def find_camera_device():
     """Returns (device_path, found_bool) for a connected USB V4L2 capture camera."""
     if _is_usb_capture_cam('/dev/my_camera'):
-        return '/dev/my_camera', True
+        return os.path.realpath('/dev/my_camera'), True
     for dev in sorted(glob.glob('/dev/v4l/by-id/*-index0')):
         if os.path.exists(dev):
-            return dev, True
+            return os.path.realpath(dev), True
     for dev in sorted(glob.glob('/dev/video*')):
         if _is_usb_capture_cam(dev):
-            return dev, True
+            return os.path.realpath(dev), True
     return '/dev/video0', False
 
 
@@ -237,19 +237,23 @@ def generate_launch_description():
             'video_device': LaunchConfiguration('camera_device'),
             'image_width': 640,
             'image_height': 480,
-            'framerate': 10.0,
-            'pixel_format': 'raw_mjpeg',
+            'framerate': 15.0,
+            'pixel_format': 'yuyv',
+            'brightness': 128,
             'io_method': 'mmap'
         }],
         output='screen'
     )
 
     # H. YOLOv11 Pose Detector Node (Auto-skipped when enable_camera:=false)
+    # Isolated to 3 OpenMP threads on big Cortex-A73 cores (cpu3..5) so cpu0..2 stay free for micro-ROS/Nav2
     yolo_pose_node = Node(
         package='yolov11_pose_detector',
         executable='pose_detector_node',
         name='yolov11_pose_detector',
         condition=IfCondition(LaunchConfiguration('enable_camera')),
+        additional_env={'OMP_NUM_THREADS': '3'},
+        parameters=[{'onnx_threads': 3}],
         output='screen'
     )
 

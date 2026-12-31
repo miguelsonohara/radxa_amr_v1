@@ -160,13 +160,13 @@ is_usb_capture_cam() {
 
 find_camera_dev() {
     if is_usb_capture_cam "/dev/my_camera"; then
-        echo "/dev/my_camera"; return 0
+        readlink -f "/dev/my_camera"; return 0
     fi
     for dev in /dev/v4l/by-id/*-index0; do
-        if [ -e "$dev" ]; then echo "$dev"; return 0; fi
+        if [ -e "$dev" ]; then readlink -f "$dev"; return 0; fi
     done
     for dev in /dev/video*; do
-        if is_usb_capture_cam "$dev"; then echo "$dev"; return 0; fi
+        if is_usb_capture_cam "$dev"; then readlink -f "$dev"; return 0; fi
     done
     return 1
 }
@@ -217,6 +217,11 @@ wait_for_time_sync 5
 wait_for_esp32 30
 wait_for_lidar 30
 wait_for_camera 3
+
+# Disable UVC dynamic framerate throttling so indoor lighting doesn't drop Logitech C925e to ~4 Hz
+if [ "$ENABLE_CAMERA" = "true" ] && [ -e "$CAM_DEV" ] && command -v v4l2-ctl >/dev/null 2>&1; then
+    v4l2-ctl -d "$CAM_DEV" -c exposure_dynamic_framerate=0 2>/dev/null || true
+fi
 
 # Reset ESP32 via DTR/RTS toggle to guarantee clean micro-ROS handshake with accurate host time
 if [ -e "$ESP32_DEV" ]; then

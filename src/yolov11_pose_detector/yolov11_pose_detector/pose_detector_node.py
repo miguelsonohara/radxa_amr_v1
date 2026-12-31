@@ -10,8 +10,8 @@ Refactored for ROS 2 Jazzy:
 
 import os
 
-# Prevent OpenMP/OpenBLAS/OpenCV thread contention on ARM SBC
-os.environ.setdefault("OMP_NUM_THREADS", "1")
+# Prevent OpenBLAS/OpenCV thread contention on ARM SBC; allow 3 OpenMP threads for isolated NCNN
+os.environ.setdefault("OMP_NUM_THREADS", "3")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
@@ -102,8 +102,10 @@ class YoloV11PoseDetectorNode(Node):
         self.declare_parameter('nms_threshold', 0.45)
         self.declare_parameter('kp_conf_threshold', 0.4)
         self.declare_parameter('onnx_input_size', 320)
-        self.declare_parameter('onnx_threads', 4)
+        self.declare_parameter('onnx_threads', 3)
         self.declare_parameter('target_fps', 5.0)
+        self.declare_parameter('cpu_affinity_cores', [3, 4, 5])
+        self.declare_parameter('nice_increment', 10)
         
         self.declare_parameter('focal_length_x', 550.0)
         self.declare_parameter('focal_length_y', 550.0)
@@ -152,6 +154,8 @@ class YoloV11PoseDetectorNode(Node):
         self.onnx_input_size = self.get_parameter('onnx_input_size').value
         self.onnx_threads = self.get_parameter('onnx_threads').value
         self.target_fps = self.get_parameter('target_fps').value
+        self.cpu_affinity_cores = [int(c) for c in self.get_parameter('cpu_affinity_cores').value]
+        self.nice_increment = int(self.get_parameter('nice_increment').value)
         self.last_inference_time = 0.0
         
         self.f_x = self.get_parameter('focal_length_x').value
@@ -183,6 +187,9 @@ class YoloV11PoseDetectorNode(Node):
         self.home_yaw = self.get_parameter('home_yaw').value
 
         self.get_logger().info("Initializing YOLOv11 Pose & Sensor Fusion Node...")
+
+        # Isolate YOLO to dedicated big cores and lower scheduling priority before thread pools start
+        self._configure_process_isolation()
 
         # ----------------------------------------------------------------------
         # 3. Model Initialization
@@ -280,6 +287,29 @@ class YoloV11PoseDetectorNode(Node):
     # ==========================================================================
     # Initialization & Status Helpers
     # ==========================================================================
+    def _configure_process_isolation(self):
+        """Pins YOLO to dedicated A73 big cores and lowers scheduling priority below control/Nav2 nodes."""
+        if self.nice_increment > 0 and hasattr(os, 'nice'):
+            try:
+                new_nice = os.nice(self.nice_increment)
+                self.get_logger().info(f"Adjusted process nice to {new_nice} (yielding to micro-ROS/Nav2)")
+            except OSError as exc:
+                self.get_logger().warn(f"Could not adjust process nice: {exc}")
+
+        if self.cpu_affinity_cores and hasattr(os, 'sched_setaffinity'):
+            try:
+                allowed = os.sched_getaffinity(0)
+                target = set(self.cpu_affinity_cores)
+                if target.issubset(allowed):
+                    os.sched_setaffinity(0, target)
+                    self.get_logger().info(f"Pinned process CPU affinity to cores {sorted(target)} (leaving remaining cores for control/Nav2)")
+                else:
+                    self.get_logger().warn(
+                        f"Requested CPU affinity {sorted(target)} not subset of allowed {sorted(allowed)}; keeping default affinity."
+                    )
+            except OSError as exc:
+                self.get_logger().warn(f"Could not set CPU affinity: {exc}")
+
     def _init_yolo_model(self):
         """Loads NCNN (fastest on ARM CPU), ONNX Runtime fallback, or PyTorch YOLO."""
         base_stem = self.model_name.replace('.onnx', '').replace('.pt', '')
@@ -301,6 +331,8 @@ class YoloV11PoseDetectorNode(Node):
                     net = ncnn.Net()
                     net.opt.use_vulkan_compute = False
                     net.opt.num_threads = int(self.onnx_threads)
+                    net.opt.lightmode = True
+                    net.opt.use_packing_layout = True
                     net.opt.use_fp16_packed = True
                     net.opt.use_fp16_storage = True
                     net.opt.use_fp16_arithmetic = True
@@ -540,21 +572,24 @@ class YoloV11PoseDetectorNode(Node):
     def image_callback(self, msg):
         cur_wall_time = time.time()
         min_interval = 1.0 / max(0.1, self.target_fps)
-        if (cur_wall_time - self.last_inference_time) < min_interval:
-            # Skip frame to maintain target FPS (~3 FPS) and conserve CPU for Nav2
+        # Allow a 15% jitter margin so 10/15/30 Hz camera frames arriving slightly early aren't dropped for a full cycle
+        if (cur_wall_time - self.last_inference_time) < (min_interval * 0.85):
             return
         self.last_inference_time = cur_wall_time
 
         start_time = cur_wall_time
         
         try:
-            if msg.encoding in ['mjpeg', '8UC1', 'jpeg', 'compressed']:
+            is_jpeg_payload = (
+                msg.encoding in ['mjpeg', 'raw_mjpeg', '8UC1', 'jpeg', 'compressed']
+                or (len(msg.data) >= 3 and msg.data[0] == 0xFF and msg.data[1] == 0xD8 and msg.data[2] == 0xFF)
+            )
+            if is_jpeg_payload:
                 np_arr = np.frombuffer(msg.data, dtype=np.uint8)
                 cv_img = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+                if cv_img is None:
+                    return
             else:
-                cv_img = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
-
-            if cv_img is None:
                 cv_img = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
 
             if cv_img is None:
@@ -791,10 +826,14 @@ class YoloV11PoseDetectorNode(Node):
         cv2.line(img, (x1 + box_w, y1 + box_h), (x1 + box_w - bracket_len, y1 + box_h), color, 2)
         cv2.line(img, (x1 + box_w, y1 + box_h), (x1 + box_w, y1 + box_h - bracket_len), color, 2)
 
-        # Semi-transparent overlay
-        overlay = img.copy()
-        cv2.rectangle(overlay, (x1, y1), (x2, y2), color, -1)
-        cv2.addWeighted(overlay, 0.1, img, 0.9, 0, img)
+        # Semi-transparent overlay (ROI-only to avoid full-frame copy/blend)
+        img_h, img_w = img.shape[:2]
+        rx1, ry1 = max(0, x1), max(0, y1)
+        rx2, ry2 = min(img_w, x2), min(img_h, y2)
+        if rx2 > rx1 and ry2 > ry1:
+            roi = img[ry1:ry2, rx1:rx2]
+            tint = np.full_like(roi, color)
+            cv2.addWeighted(tint, 0.1, roi, 0.9, 0, dst=roi)
 
         # Label tag
         label = f"{label_prefix}: {score:.2f}"
@@ -1223,9 +1262,13 @@ class YoloV11PoseDetectorNode(Node):
     def _draw_hud(self, img, inf_time_ms, num_persons):
         """Renders HUD telemetry overlay panel."""
         hud_w, hud_h = 240, 180
-        hud_overlay = img.copy()
-        cv2.rectangle(hud_overlay, (10, 10), (10 + hud_w, 10 + hud_h), COLOR_DARK_GRAY, -1)
-        cv2.addWeighted(hud_overlay, 0.65, img, 0.35, 0, img)
+        img_h, img_w = img.shape[:2]
+        x1, y1 = 10, 10
+        x2, y2 = min(img_w, x1 + hud_w), min(img_h, y1 + hud_h)
+        if x2 > x1 and y2 > y1:
+            roi = img[y1:y2, x1:x2]
+            hud_bg = np.full_like(roi, COLOR_DARK_GRAY)
+            cv2.addWeighted(hud_bg, 0.65, roi, 0.35, 0, dst=roi)
 
         cv2.rectangle(img, (10, 10), (10 + hud_w, 10 + hud_h), COLOR_EMERALD, 1, cv2.LINE_AA)
         cv2.putText(img, "YOLOv11 SENSOR FUSION", (20, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.5, COLOR_EMERALD, 1, cv2.LINE_AA)

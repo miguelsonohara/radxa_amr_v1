@@ -14,6 +14,7 @@ import json
 import math
 import os
 import re
+import signal
 import sys
 import socketserver
 import subprocess
@@ -1000,6 +1001,7 @@ class RobotAgentHTTPHandler(http.server.BaseHTTPRequestHandler):
 
 class ThreadedTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = True
+    daemon_threads = True
 
 
 def main():
@@ -1014,11 +1016,22 @@ def main():
     server_address = ("0.0.0.0", PORT)
     print(f"[robot_agent] Starting Robot Core Agent Daemon on http://0.0.0.0:{PORT}...")
     with ThreadedTCPServer(server_address, RobotAgentHTTPHandler) as httpd:
+        def _handle_sigterm(signum, frame):
+            print(f"\n[robot_agent] Received signal {signum}, shutting down...")
+            threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+        signal.signal(signal.SIGTERM, _handle_sigterm)
         print(f"[robot_agent] Ready to receive commands from Web Gateway (wifi_manager_node).")
         try:
             httpd.serve_forever()
         except KeyboardInterrupt:
             print("\n[robot_agent] Shutting down.")
+        finally:
+            try:
+                if HAS_ROS and rclpy.ok():
+                    rclpy.shutdown()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
